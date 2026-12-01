@@ -9,7 +9,13 @@ dev
 * add ``LineOfSightPowerSpectrum`` (``meer21cm.los``): the one-dimensional
   line-of-sight estimator and its transverse-integral model
 * add ``RadialTransferFunction`` and ``radial_transfer`` for the radial window
-  of channel averaging and regridding
+  of channel averaging and regridding, and extend ``RadialTransferFunction``
+  (plus ``radial_cleaning_transfer`` and ``run_radial_tf_calculation``) with
+  mock-injection foreground signal-loss transfer using
+  :math:`R_{m+d}(m+d) - R_d\,d` cross-correlated with :math:`m`
+  (``project_combined=True``, ``subtract_cleaned_data=True``,
+  ``mean_center_map=True``, and ``mock_dilution`` defaults consistent with
+  ``TransferFunction``)
 * add ``periodic_hann`` and ``taper_values``
 * field-level Kaiser RSD uses the local plane-parallel operator
   :math:`f\,\hat n_i\hat n_j\partial_i u_j`
