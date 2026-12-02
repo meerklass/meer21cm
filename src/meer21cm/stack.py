@@ -2132,6 +2132,7 @@ class Stacking(PowerSpectrum):
         self,
         lags,
         clean_matrix=None,
+        radial_transfer=None,
         which="cross",
         include_mean_amp=True,
         cross_shot_noise=0.0,
@@ -2142,6 +2143,8 @@ class Stacking(PowerSpectrum):
         **window_kwargs,
     ):
         """Compute exact channel-contracted model profiles for a list of ``(di, dj)`` lags."""
+        if clean_matrix is not None and radial_transfer is not None:
+            raise ValueError("Pass either clean_matrix or radial_transfer, not both")
         use_corr = self.stack_estimator == "correlation"
         chi_all = self.chi_ch
         dchi_all = self.dchi_ch
@@ -2193,6 +2196,28 @@ class Stacking(PowerSpectrum):
             kpar_max=kpar_max,
             n_kpar_eval=n_kpar_eval,
         )
+        if radial_transfer is None:
+            tf_quad = None
+        elif hasattr(radial_transfer, "cleaning_transfer"):
+            tf_quad = np.asarray(
+                radial_transfer.cleaning_transfer(kpar_quad, zero_dc=True), dtype=float
+            )
+        elif callable(radial_transfer):
+            tf_quad = np.asarray(radial_transfer(kpar_quad), dtype=float)
+        else:
+            raise TypeError(
+                "radial_transfer must be a RadialTransferFunction or a callable "
+                f"T_clean(kpar), got {type(radial_transfer).__name__}"
+            )
+        if tf_quad is not None:
+            if tf_quad.shape != kpar_quad.shape:
+                raise ValueError(
+                    f"radial_transfer returned shape {tf_quad.shape}, expected {kpar_quad.shape}"
+                )
+            if not np.all(np.isfinite(tf_quad)):
+                raise ValueError(
+                    "radial_transfer returned non-finite values on kpar_quad"
+                )
         model_1d = self._one_dim_model
         edges_kp = model_1d.kperp_edges
         kperp = 0.5 * (edges_kp[:-1] + edges_kp[1:])
@@ -2238,6 +2263,8 @@ class Stacking(PowerSpectrum):
                 )
                 p1d_eval = np.sum(measure * power_3d * w_perp[:, None], axis=0)
                 p1d_quad = CubicSpline(kpar_eval, p1d_eval)(kpar_quad)
+                if tf_quad is not None:
+                    p1d_quad = p1d_quad * tf_quad
                 cov_cache[sym_key] = channel_cross_covariance(
                     chi_work,
                     dchi_work,
@@ -2264,6 +2291,7 @@ class Stacking(PowerSpectrum):
     def model_3d_stack(
         self,
         clean_matrix=None,
+        radial_transfer=None,
         which="cross",
         include_mean_amp=True,
         cross_shot_noise=0.0,
@@ -2279,14 +2307,25 @@ class Stacking(PowerSpectrum):
         :attr:`stack_estimator`, :attr:`stack_weighting`, :attr:`symmetrize`,
         :attr:`dchi_mpc`, map weights :attr:`w_HI`, galaxy/random selection,
         square-pixel window (:math:`|W_{\rm pix}|^2`), dish beam
-        (:math:`W_{\rm beam}`), and an optional linear cleaning matrix
-        :math:`\mathbb{M}` (in the map's native channel order).
+        (:math:`W_{\rm beam}`), and either an optional linear cleaning matrix
+        :math:`\mathbb{M}` (in the map's native channel order) or an empirical
+        radial cleaning transfer function :math:`T_{\rm clean}(k_\parallel)`.
 
         Parameters
         ----------
         clean_matrix : array_like, optional
             Linear frequency-axis cleaning operator :math:`\mathbb{M}` of shape
             ``(n_ch, n_ch)`` in the map's native ``self.nu`` channel order.
+            Mutually exclusive with ``radial_transfer``.
+        radial_transfer : RadialTransferFunction or callable, optional
+            Empirical radial foreground-cleaning transfer
+            :math:`T_{\rm clean}(k_\parallel)` applied separably to
+            :math:`P_{1D}(k_\parallel)` before the channel-covariance integral.
+            When a :class:`~meer21cm.transfer.RadialTransferFunction` is passed,
+            its :meth:`~meer21cm.transfer.RadialTransferFunction.cleaning_transfer`
+            method is called with ``zero_dc=True`` (without :math:`T_{\rm geom}`,
+            since channelisation is already integrated analytically). Mutually
+            exclusive with ``clean_matrix``.
         which : {'cross', 'auto_1', 'auto_2'}, default 'cross'
             Model power spectrum passed to :meth:`power_kmu`.
         include_mean_amp : bool, default True
@@ -2320,6 +2359,7 @@ class Stacking(PowerSpectrum):
         profiles = self._model_for_lags(
             lags,
             clean_matrix=clean_matrix,
+            radial_transfer=radial_transfer,
             which=which,
             include_mean_amp=include_mean_amp,
             cross_shot_noise=cross_shot_noise,
@@ -2343,6 +2383,7 @@ class Stacking(PowerSpectrum):
         weights_2d=None,
         normalize=True,
         clean_matrix=None,
+        radial_transfer=None,
         which="cross",
         include_mean_amp=True,
         cross_shot_noise=0.0,
@@ -2369,7 +2410,7 @@ class Stacking(PowerSpectrum):
             Custom 2D angular weight array overriding ``aperture``.
         normalize : bool, default True
             Normalise the 2D aperture weights to unit sum before contraction.
-        clean_matrix, which, include_mean_amp, cross_shot_noise, separable_weights, dchi_gal, kpar_max, n_kpar_eval, **window_kwargs
+        clean_matrix, radial_transfer, which, include_mean_amp, cross_shot_noise, separable_weights, dchi_gal, kpar_max, n_kpar_eval, **window_kwargs
             Forwarded to the channel-space model (see :meth:`model_3d_stack`).
 
         Returns
@@ -2399,6 +2440,7 @@ class Stacking(PowerSpectrum):
         profiles = self._model_for_lags(
             active_lags,
             clean_matrix=clean_matrix,
+            radial_transfer=radial_transfer,
             which=which,
             include_mean_amp=include_mean_amp,
             cross_shot_noise=cross_shot_noise,

@@ -1762,3 +1762,197 @@ def test_quadratic_model_uses_global_zero_lag_q0():
             assert np.allclose(m_quad, expected_quad, rtol=1e-12, atol=1e-15)
             # Confirm off-centre lag denominator actually differed from Q0_global
             assert den_cube[mid + 2, mid + 2, c0] < 0.5 * q0_global
+
+
+def test_stacking_model_with_radial_transfer():
+    """Verify Stacking.model_1d_stack / model_3d_stack with radial_transfer."""
+    from meer21cm.transfer import RadialTransferFunction
+
+    n_pix = 5
+    n_ch = 24
+    wcs = create_wcs(145.0, -1.7, [n_pix, n_pix], 0.5)
+    nu = 900e6 + np.arange(n_ch) * 0.5e6
+    sky_g = wcs.pixel_to_world(2, 2)
+    sky_r = wcs.pixel_to_world(3, 2)
+
+    worker = Stacking(
+        data=np.zeros((n_pix, n_pix, n_ch)),
+        weights_map_pixel=np.ones((n_pix, n_pix, n_ch)),
+        nu=nu,
+        wproj=wcs,
+        num_pix_x=n_pix,
+        num_pix_y=n_pix,
+        ra_gal=np.array([sky_g.ra.deg]),
+        dec_gal=np.array([sky_g.dec.deg]),
+        z_gal=np.array([freq_to_redshift(nu[n_ch // 2])]),
+        ra_rand=np.array([sky_r.ra.deg]),
+        dec_rand=np.array([sky_r.dec.deg]),
+        z_rand=np.array([freq_to_redshift(nu[n_ch // 2])]),
+        tracer_bias_1=1.2,
+        tracer_bias_2=1.8,
+        sigma_v_1=200.0,
+        sigma_v_2=150.0,
+        mean_amp_1="average_hi_temp",
+        mean_amp_2=1.0,
+        omega_hi=0.0006,
+        kaiser_rsd=True,
+        sigma_beam_ch=np.full(n_ch, 0.6),
+        stack_estimator="correlation",
+        stack_angular_num_nearby_pix=2,
+        dchi_mpc=4.0,
+        n_kperp=64,
+        n_chi=3,
+        filter_map_los=False,
+        auto_set_radecnu_bounds=False,
+        init_box_from_map_data=False,
+    )
+
+    bare_3d = worker.model_3d_stack(n_kpar_eval=64)
+    bare_1d = worker.model_1d_stack(aperture="central", n_kpar_eval=64)
+
+    # Unit callable radial_transfer reproduces bare model identically
+    unit_3d = worker.model_3d_stack(
+        radial_transfer=lambda k: np.ones_like(k), n_kpar_eval=64
+    )
+    unit_1d = worker.model_1d_stack(
+        aperture="central", radial_transfer=lambda k: np.ones_like(k), n_kpar_eval=64
+    )
+    assert np.allclose(unit_3d, bare_3d, rtol=1e-12, atol=1e-15)
+    assert np.allclose(unit_1d, bare_1d, rtol=1e-12, atol=1e-15)
+
+    # RadialTransferFunction uses cleaning_transfer(..., zero_dc=True) ONLY (no T_geom double-counting)
+    rtf = RadialTransferFunction.from_stacking(worker)
+    k_knots = np.array([0.05, 0.15, 0.30])
+    tf_knots = np.array([0.35, 0.85, 0.95])
+    rtf.set_cleaning_transfer(k_knots, tf_knots, zero_dc=True)
+
+    mod_rtf_3d = worker.model_3d_stack(radial_transfer=rtf, n_kpar_eval=64)
+    mod_call_3d = worker.model_3d_stack(
+        radial_transfer=lambda k: rtf.cleaning_transfer(k, zero_dc=True),
+        n_kpar_eval=64,
+    )
+    assert np.allclose(mod_rtf_3d, mod_call_3d, rtol=1e-12, atol=1e-15)
+
+    # Cleaning suppresses zero-lag peak and creates negative PCA wings from T_clean(0)=0
+    c_mid = bare_1d.size // 2
+    mod_rtf_central = worker.model_1d_stack(
+        aperture="central", radial_transfer=rtf, n_kpar_eval=64
+    )
+    assert mod_rtf_central[c_mid] < bare_1d[c_mid]
+    assert np.min(mod_rtf_central) < 0.0
+
+    # Separable across all apertures: model_1d_stack matches project_1d(model_3d_stack)
+    for ap, rad in [("central", None), ("tophat", 1.5), ("gaussian", 1.2)]:
+        m1 = worker.model_1d_stack(
+            aperture=ap, radius=rad, radial_transfer=rtf, n_kpar_eval=64
+        )
+        m1_proj = worker.project_1d(mod_rtf_3d, aperture=ap, radius=rad)
+        assert np.allclose(m1, m1_proj, rtol=1e-12, atol=1e-15)
+
+    # Guardrails: mutually exclusive with clean_matrix; invalid type / shape / NaN raise
+    with pytest.raises(ValueError, match="not both"):
+        worker.model_1d_stack(
+            clean_matrix=np.eye(n_ch), radial_transfer=rtf, n_kpar_eval=64
+        )
+    with pytest.raises(TypeError, match="radial_transfer"):
+        worker.model_1d_stack(radial_transfer=123, n_kpar_eval=64)
+    with pytest.raises(ValueError, match="shape"):
+        worker.model_1d_stack(radial_transfer=lambda k: np.ones(3), n_kpar_eval=64)
+    with pytest.raises(ValueError, match="non-finite"):
+        worker.model_1d_stack(
+            radial_transfer=lambda k: np.full_like(k, np.nan), n_kpar_eval=64
+        )
+
+
+def test_stacking_model_with_radial_transfer():
+    """Verify radial_transfer integration in model_1d_stack and model_3d_stack."""
+    from meer21cm.transfer import RadialTransferFunction
+
+    n_pix = 5
+    n_ch = 24
+    wcs = create_wcs(180.0, 0.0, [n_pix, n_pix], 0.5)
+    nu = np.linspace(900e6, 960e6, n_ch)
+    sigma_k = 0.08
+    amp = 1e4
+
+    def p_gauss(k, mu):
+        return amp * np.exp(-0.5 * (k / sigma_k) ** 2)
+
+    worker = Stacking(
+        data=np.zeros((n_pix, n_pix, n_ch)),
+        weights_map_pixel=np.ones((n_pix, n_pix, n_ch)),
+        nu=nu,
+        wproj=wcs,
+        num_pix_x=n_pix,
+        num_pix_y=n_pix,
+        stack_estimator="correlation",
+        stack_weighting="conventional",
+        stack_angular_num_nearby_pix=2,
+        dchi_mpc=6.0,
+        n_kperp=48,
+        n_chi=2,
+        power_kmu_func=p_gauss,
+        filter_map_los=False,
+        auto_set_radecnu_bounds=False,
+        init_box_from_map_data=False,
+    )
+
+    bare_3d = worker.model_3d_stack(n_kpar_eval=64)
+    bare_1d = worker.model_1d_stack(aperture="central", n_kpar_eval=64)
+
+    # Unit callable matches bare model identically
+    unit_3d = worker.model_3d_stack(
+        radial_transfer=lambda k: np.ones_like(k), n_kpar_eval=64
+    )
+    unit_1d = worker.model_1d_stack(
+        aperture="central", radial_transfer=lambda k: np.ones_like(k), n_kpar_eval=64
+    )
+    assert np.allclose(unit_3d, bare_3d, rtol=1e-13, atol=1e-15)
+    assert np.allclose(unit_1d, bare_1d, rtol=1e-13, atol=1e-15)
+
+    # Constant callable scales model linearly
+    half_1d = worker.model_1d_stack(
+        aperture="gaussian",
+        radius=1.0,
+        radial_transfer=lambda k: np.full_like(k, 0.5),
+        n_kpar_eval=64,
+    )
+    bare_gauss = worker.model_1d_stack(aperture="gaussian", radius=1.0, n_kpar_eval=64)
+    assert np.allclose(half_1d, 0.5 * bare_gauss, rtol=1e-13, atol=1e-15)
+
+    # RadialTransferFunction applies cleaning_transfer(k, zero_dc=True) ONLY (not T_geom)
+    rtf = RadialTransferFunction.from_stacking(worker)
+    k_knots = np.array([0.04, 0.08, 0.15, 0.30])
+    t_knots = np.array([0.25, 0.65, 0.90, 0.96])
+    rtf.set_cleaning_transfer(k_knots, t_knots, zero_dc=True)
+
+    rtf_3d = worker.model_3d_stack(radial_transfer=rtf, n_kpar_eval=64)
+    call_3d = worker.model_3d_stack(
+        radial_transfer=lambda k: rtf.cleaning_transfer(k, zero_dc=True),
+        n_kpar_eval=64,
+    )
+    assert np.allclose(rtf_3d, call_3d, rtol=1e-13, atol=1e-15)
+
+    # Consistent projection for central, tophat, and gaussian apertures
+    for ap, rad in (("central", None), ("tophat", 1.5), ("gaussian", 1.0)):
+        m1d = worker.model_1d_stack(
+            aperture=ap, radius=rad, radial_transfer=rtf, n_kpar_eval=64
+        )
+        proj = worker.project_1d(rtf_3d, aperture=ap, radius=rad)
+        assert np.allclose(m1d, proj, rtol=1e-13, atol=1e-15)
+
+    # PCA-like high-pass T_clean(0)=0 suppresses the s_par=0 peak and creates negative wings
+    c0 = bare_1d.size // 2
+    rtf_1d = worker.model_1d_stack(
+        aperture="central", radial_transfer=rtf, n_kpar_eval=64
+    )
+    assert 0.0 < rtf_1d[c0] < bare_1d[c0]
+    assert np.min(rtf_1d) < 0.0
+
+    # Validation errors
+    with pytest.raises(ValueError, match="not both"):
+        worker.model_1d_stack(clean_matrix=np.eye(n_ch), radial_transfer=rtf)
+    with pytest.raises(TypeError, match="radial_transfer"):
+        worker.model_1d_stack(radial_transfer=123)
+    with pytest.raises(ValueError, match="radial_transfer returned shape"):
+        worker.model_1d_stack(radial_transfer=lambda k: np.ones(2))

@@ -1671,3 +1671,251 @@ def test_radial_transfer_from_los_set_empirical_and_parallel_run(tmp_path):
     assert rtf.run(ps, []) == []
     with pytest.raises(ValueError, match="Invalid pool"):
         rtf.run(ps, [0], pool="invalid")
+
+
+def test_radial_transfer_mock_amplitude_and_dilution_composition():
+    """mock_amplitude scales injection and composes multiplicatively with mock_dilution."""
+    rng = np.random.default_rng(71)
+    n_ch = 24
+    chi_ch = np.linspace(1500.0, 1800.0, n_ch)
+    chi_u = np.linspace(chi_ch.min(), chi_ch.max(), 48)
+    dchi_u = float(chi_u[1] - chi_u[0])
+    kpar_edges = np.linspace(0.03, 0.25, 5)
+
+    modes = np.vstack([np.ones(n_ch), np.linspace(-1.0, 1.0, n_ch)])
+    rmat = _los_projector(modes)
+    data = 3.0 * np.ones((6, 6, n_ch)) + 0.1 * rng.normal(size=(6, 6, n_ch))
+    mock = 0.05 * rng.normal(size=(6, 6, n_ch))
+    dilution = np.linspace(0.5, 1.0, n_ch)[None, None, :] * np.ones((6, 6, 1))
+
+    # Fixed R_mat: mock_amplitude=0.1 matches mock_amplitude=1.0 identically
+    rtf_1 = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        R_mat=rmat,
+        uncleaned_data=data,
+        mean_center_map=False,
+        mock_amplitude=1.0,
+    )
+    rtf_eps = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        R_mat=rmat,
+        uncleaned_data=data,
+        mean_center_map=False,
+        mock_amplitude=0.1,
+    )
+    assert np.allclose(rtf_eps.clean_mock(mock), rtf_1.clean_mock(mock), atol=1e-12)
+    _, tf_1 = rtf_1.measure_mock_transfer(mock, kpar_edges, include_geometric=False)
+    _, tf_eps = rtf_eps.measure_mock_transfer(mock, kpar_edges, include_geometric=False)
+    assert np.allclose(tf_eps, tf_1, rtol=1e-12)
+
+    # Composes multiplicatively with mock_dilution (PCA mode)
+    rtf_comp = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        N_fg=2,
+        uncleaned_data=data,
+        mock_dilution=dilution,
+        mock_amplitude=0.2,
+    )
+    rtf_manual = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        N_fg=2,
+        uncleaned_data=data,
+        mock_dilution=0.2 * dilution,
+        mock_amplitude=1.0,
+    )
+    assert np.allclose(
+        rtf_comp.clean_mock(mock), rtf_manual.clean_mock(mock), rtol=1e-12, atol=1e-12
+    )
+    with pytest.raises(ValueError, match="mock_amplitude"):
+        RadialTransferFunction(chi_u, dchi_u, mock_amplitude=0.0)
+    with pytest.raises(ValueError, match="mock_amplitude"):
+        RadialTransferFunction(chi_u, dchi_u, mock_amplitude=-0.5)
+
+
+def test_radial_transfer_cleaning_transfer_zero_dc_and_extrapolation():
+    """cleaning_transfer pins T(0)=0 by default, ramps to k_min, and holds high-k plateau."""
+    chi_ch = np.linspace(1500.0, 1800.0, 24)
+    chi_u = np.linspace(chi_ch.min(), chi_ch.max(), 48)
+    dchi_u = float(chi_u[1] - chi_u[0])
+    rtf = RadialTransferFunction(chi_u, dchi_u, chi_ch=chi_ch)
+
+    # Before empirical transfer is set, cleaning_transfer returns ones
+    k_probe = np.array([0.0, 0.02, 0.05, 0.15, 0.50])
+    assert np.allclose(rtf.cleaning_transfer(k_probe), 1.0)
+
+    k_knots = np.array([0.04, 0.10, 0.20])
+    t_knots = np.array([0.40, 0.80, 0.95])
+    rtf.set_cleaning_transfer(k_knots, t_knots, zero_dc=True)
+
+    # Exact values: T(0)=0, linear ramp at 0.02 -> 0.20, knots exact, right clamp 0.95
+    vals = rtf.cleaning_transfer(np.array([0.0, 0.02, 0.04, 0.10, 0.20, 0.60]))
+    assert np.allclose(vals, [0.0, 0.20, 0.40, 0.80, 0.95, 0.95])
+
+    # zero_dc=False clamps left edge to t_knots[0]
+    vals_nodc = rtf.cleaning_transfer(np.array([0.0, 0.02, 0.04]), zero_dc=False)
+    assert np.allclose(vals_nodc, [0.40, 0.40, 0.40])
+
+    # transfer(k) == geometric_transfer(k) * cleaning_transfer(k)
+    assert np.allclose(
+        rtf.transfer(k_probe),
+        rtf.geometric_transfer(k_probe) * rtf.cleaning_transfer(k_probe),
+    )
+
+
+def test_radial_transfer_galaxy_cross_mode_and_from_stacking(tmp_path):
+    """Footprint-matched HI x galaxy cross mode, from_stacking, and parallel run()."""
+    from meer21cm.stack import Stacking
+    from meer21cm.transfer import paint_galaxy_fkp_cube
+
+    rng = np.random.default_rng(83)
+    nu = np.linspace(900e6, 980e6, 28)
+    wproj = create_wcs(180.0, 0.0, [8, 8], [0.5, 0.5])
+    shape = (8, 8, nu.size)
+
+    # Partial galaxy footprint covering only the interior [2:6, 2:6] pixels
+    xx, yy = np.meshgrid(np.arange(8), np.arange(8), indexing="ij")
+    ra_map, dec_map = wproj.all_pix2world(xx, yy, 0)
+    z_ch = freq_to_redshift(nu)
+
+    n_rand = 400
+    ix_r = rng.integers(2, 6, size=n_rand)
+    iy_r = rng.integers(2, 6, size=n_rand)
+    ic_r = rng.integers(0, nu.size, size=n_rand)
+    ra_rand = ra_map[ix_r, iy_r]
+    dec_rand = dec_map[ix_r, iy_r]
+    z_rand = z_ch[ic_r]
+
+    # Build a correlated HI signal + mock galaxy sample inside [2:6, 2:6]
+    mock_hi = rng.normal(0.0, 0.1, size=shape)
+    # Place galaxies preferentially where mock_hi > 0 inside the footprint
+    n_gal = 120
+    ix_g = rng.integers(2, 6, size=n_gal)
+    iy_g = rng.integers(2, 6, size=n_gal)
+    ic_g = rng.integers(0, nu.size, size=n_gal)
+    w_gal = 1.0 + 3.0 * np.clip(mock_hi[ix_g, iy_g, ic_g], -0.2, 0.5)
+    ra_gal = ra_map[ix_g, iy_g]
+    dec_gal = dec_map[ix_g, iy_g]
+    z_gal = z_ch[ic_g]
+
+    rand_cube = paint_galaxy_fkp_cube(ra_rand, dec_rand, z_rand, wproj, nu, shape)
+    gal_fkp = paint_galaxy_fkp_cube(
+        ra_gal,
+        dec_gal,
+        z_gal,
+        wproj,
+        nu,
+        shape,
+        weights=w_gal,
+        random_counts=rand_cube,
+    )
+    # Zero outside the [2:6, 2:6] footprint and zero total sum
+    assert np.allclose(gal_fkp[:2, :, :], 0.0)
+    assert np.allclose(gal_fkp[6:, :, :], 0.0)
+    assert np.isclose(np.sum(gal_fkp), 0.0, atol=1e-12)
+
+    # Build via from_stacking with non-uniform w_HI and randoms attached
+    w_hi = np.ones(shape, dtype=float)
+    w_hi[0, :, :] = 0.0  # masked edge
+    fg = 5.0 * np.linspace(1.0, 1.8, nu.size)[None, None, :] + 0.05 * rng.normal(
+        size=shape
+    )
+    stack = Stacking(
+        data=fg,
+        weights_map_pixel=w_hi,
+        nu=nu,
+        wproj=wproj,
+        num_pix_x=8,
+        num_pix_y=8,
+        ra_rand=ra_rand,
+        dec_rand=dec_rand,
+        z_rand=z_rand,
+        filter_map_los=False,
+        auto_set_radecnu_bounds=False,
+        init_box_from_map_data=False,
+    )
+    kpar_edges = np.linspace(0.03, 0.18, 5)
+    # Fixed scalar attenuation R_mat = 0.7 * I => T_clean must equal 0.7 identically
+    rtf_const = RadialTransferFunction.from_stacking(
+        stack,
+        R_mat=0.7 * np.eye(nu.size),
+        uncleaned_data=fg,
+        mean_center_map=False,
+        k1dbins=kpar_edges,
+    )
+    assert rtf_const.random_counts is not None
+    assert np.allclose(rtf_const.random_counts, rand_cube)
+    assert np.allclose(rtf_const.map_weights, w_hi)
+
+    # Perturbing mock_hi OUTSIDE the galaxy footprint must NOT change HI x gal TF
+    mock_hi_pert = mock_hi.copy()
+    mock_hi_pert[:2, :, :] += 50.0 * rng.normal(size=(2, 8, nu.size))
+    k_g, tf_g = rtf_const.measure_mock_transfer(
+        mock_hi, kpar_edges, mock_data_2=gal_fkp, include_geometric=False
+    )
+    k_gp, tf_gp = rtf_const.measure_mock_transfer(
+        mock_hi_pert, kpar_edges, mock_data_2=gal_fkp, include_geometric=False
+    )
+    assert np.allclose(k_g, k_gp)
+    assert np.allclose(tf_g, 0.7, rtol=1e-11)
+    assert np.allclose(tf_gp, tf_g, rtol=1e-11)
+
+    # Precomputed mock directory + worker argument contract for type="cross"
+    saver = MockSimulation(
+        nu=nu, wproj=wproj, num_pix_x=8, num_pix_y=8, flat_sky=True, seed=0
+    )
+    saver.data = mock_hi
+    saver._ra_gal = ra_gal
+    saver._dec_gal = dec_gal
+    saver._z_gal = z_gal
+    saver.weights_gal = w_gal
+    prefix = str(tmp_path) + os.sep
+    saver.save_mock_products(prefix, seed=0)
+
+    ps = MockSimulation(
+        nu=nu,
+        nu_min=float(nu.min()) - 1.0,
+        nu_max=float(nu.max()) + 1.0,
+        wproj=wproj,
+        num_pix_x=8,
+        num_pix_y=8,
+        flat_sky=True,
+        seed=0,
+    )
+    rtf_pca = RadialTransferFunction.from_stacking(
+        stack, N_fg=2, uncleaned_data=fg, mock_amplitude=0.2, k1dbins=kpar_edges
+    )
+    arg = rtf_pca.get_arg_list_for_parallel(
+        ps,
+        [0],
+        type="cross",
+        mock_directory=prefix,
+        include_geometric=False,
+        return_power_1d=True,
+    )[0]
+    inspect.signature(run_radial_tf_calculation).bind(*arg)
+    assert pickle.dumps(arg)
+    direct = run_radial_tf_calculation(*arg)
+    assert len(direct) == 3
+    assert np.all(np.isfinite(direct[0]))
+
+    pooled = rtf_pca.run(
+        ps,
+        [0],
+        type="cross",
+        mock_directory=prefix,
+        include_geometric=False,
+        return_power_1d=True,
+        num_process=1,
+    )
+    assert len(pooled) == 1
+    assert np.allclose(pooled[0][0], direct[0])
+    with pytest.raises(ValueError, match="type must be"):
+        rtf_pca.get_arg_list_for_parallel(ps, [0], type="invalid")

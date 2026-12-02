@@ -10,12 +10,13 @@ dev
   line-of-sight estimator and its transverse-integral model
 * add ``RadialTransferFunction`` and ``radial_transfer`` for the radial window
   of channel averaging and regridding, and extend ``RadialTransferFunction``
-  (plus ``radial_cleaning_transfer`` and ``run_radial_tf_calculation``) with
-  mock-injection foreground signal-loss transfer using
-  :math:`R_{m+d}(m+d) - R_d\,d` cross-correlated with :math:`m`
-  (``project_combined=True``, ``subtract_cleaned_data=True``,
-  ``mean_center_map=True``, and ``mock_dilution`` defaults consistent with
-  ``TransferFunction``)
+  (plus ``radial_cleaning_transfer``, ``paint_galaxy_fkp_cube``, and
+  ``run_radial_tf_calculation``) with mock-injection foreground signal-loss
+  transfer using :math:`R_{m+d}(m+d) - R_d\,d` in both HI × HI and
+  footprint-matched HI × simulated-galaxy cross mode
+  (``from_stacking``, ``mock_amplitude``, ``map_weights``, ``random_counts``,
+  ``cleaning_transfer(zero_dc=True)``, and ``TransferFunction``-consistent
+  defaults)
 * add ``periodic_hann`` and ``taper_values``
 * field-level Kaiser RSD uses the local plane-parallel operator
   :math:`f\,\hat n_i\hat n_j\partial_i u_j`
@@ -39,7 +40,8 @@ dev
   ``channel_cross_covariance``, and ``contract_channel_covariance``) supporting
   :math:`|W_{\rm pix}|^2`, continuous or discrete-grid dish beams, non-separable
   3D map/galaxy weights, jagged comoving bins, and optional linear cleaning
-  matrices :math:`\mathbb{M}`
+  matrices :math:`\mathbb{M}` or empirical ``radial_transfer`` functions
+  :math:`T_{\rm clean}(k_\parallel)`
 * unify shared 1D transverse-projection modelling in ``meer21cm.los_model``
   (``OneDimPowerModel``, ``azimuthal_pixel_window``, ``beam_window``,
   ``discrete_beam_window``, ``pixel_window_power``,
