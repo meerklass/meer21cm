@@ -1956,3 +1956,5 @@ def test_stacking_model_with_radial_transfer():
         worker.model_1d_stack(radial_transfer=123)
     with pytest.raises(ValueError, match="radial_transfer returned shape"):
         worker.model_1d_stack(radial_transfer=lambda k: np.ones(2))
+    with pytest.raises(ValueError, match="non-finite"):
+        worker.model_1d_stack(radial_transfer=lambda k: np.full_like(k, np.nan))

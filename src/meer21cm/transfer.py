@@ -2134,9 +2134,6 @@ def run_radial_tf_calculation(
 
     mock_data_2 = None
     if mode == "cross":
-        w_gal = getattr(mock, "weights_gal", None)
-        if w_gal is not None and np.size(w_gal) != np.size(mock.ra_gal):
-            w_gal = None
         mock_data_2 = paint_galaxy_fkp_cube(
             mock.ra_gal,
             mock.dec_gal,
@@ -2144,7 +2141,7 @@ def run_radial_tf_calculation(
             mock.wproj,
             mock.nu,
             mock.data.shape,
-            weights=w_gal,
+            weights=getattr(mock, "weights_gal", None),
             random_counts=random_counts,
             centre_pixels=centre_pixels,
         )
@@ -2560,8 +2557,9 @@ class RadialTransferFunction:
             dec_r = getattr(stack, "dec_rand", None)
             z_r = getattr(stack, "z_rand", None)
             if ra_r is not None and dec_r is not None and z_r is not None:
-                if stack.data is not None:
-                    cube_shape = tuple(np.asarray(stack.data).shape)
+                data_arr = None if stack.data is None else np.asarray(stack.data)
+                if data_arr is not None and data_arr.ndim == 3:
+                    cube_shape = tuple(data_arr.shape)
                 else:
                     cube_shape = (
                         int(stack.num_pix_x),

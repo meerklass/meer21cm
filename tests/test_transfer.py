@@ -1668,6 +1668,16 @@ def test_radial_transfer_from_los_set_empirical_and_parallel_run(tmp_path):
     )
     assert len(pooled) == 1
     assert np.allclose(pooled[0][0], direct[0])
+    pooled_mpi = rtf.run(
+        ps,
+        [0],
+        mock_directory=prefix,
+        return_power_1d=True,
+        pool="mpi",
+        num_process=1,
+    )
+    assert len(pooled_mpi) == 1
+    assert np.allclose(pooled_mpi[0][0], direct[0])
     assert rtf.run(ps, []) == []
     with pytest.raises(ValueError, match="Invalid pool"):
         rtf.run(ps, [0], pool="invalid")
@@ -1919,3 +1929,359 @@ def test_radial_transfer_galaxy_cross_mode_and_from_stacking(tmp_path):
     assert np.allclose(pooled[0][0], direct[0])
     with pytest.raises(ValueError, match="type must be"):
         rtf_pca.get_arg_list_for_parallel(ps, [0], type="invalid")
+
+
+def test_radial_transfer_weights_broadcasting_uniform_grid_and_from_stacking_no_data():
+    """2D/1D weight broadcasting, sightline_weights, chi_ch=None, zero randoms, data=None."""
+    from meer21cm.stack import Stacking
+    from meer21cm.transfer import paint_galaxy_fkp_cube
+
+    rng = np.random.default_rng(101)
+    n_ch = 24
+    chi_ch = np.linspace(1500.0, 1800.0, n_ch)
+    chi_u = np.linspace(chi_ch.min(), chi_ch.max(), 48)
+    dchi_u = float(chi_u[1] - chi_u[0])
+    kpar_edges = np.linspace(0.03, 0.25, 5)
+    shape = (6, 6, n_ch)
+
+    fg = 4.0 * np.linspace(1.0, 2.0, n_ch)[None, None, :] + 0.1 * rng.normal(size=shape)
+    mock = 0.05 * rng.normal(size=shape)
+
+    # 2D spatial weights broadcast identically to explicit 3D weights
+    w_2d = rng.uniform(0.5, 1.5, size=(6, 6))
+    w_2d[0, :] = 0.0
+    w_2d_3d = np.broadcast_to(w_2d[..., None], shape).copy()
+    rtf_2d = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        N_fg=2,
+        uncleaned_data=fg,
+        pca_map_weights=w_2d,
+        map_weights=w_2d,
+    )
+    rtf_2d_ref = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        N_fg=2,
+        uncleaned_data=fg,
+        pca_map_weights=w_2d_3d,
+        map_weights=w_2d_3d,
+    )
+    _, tf_2d = rtf_2d.measure_mock_transfer(mock, kpar_edges, include_geometric=False)
+    _, tf_2d_ref = rtf_2d_ref.measure_mock_transfer(
+        mock, kpar_edges, include_geometric=False
+    )
+    assert np.allclose(tf_2d, tf_2d_ref, rtol=1e-12)
+
+    # 1D spectral weights broadcast identically to explicit 3D weights
+    w_1d = np.linspace(0.5, 1.5, n_ch)
+    w_1d[5] = 0.0
+    w_1d_3d = np.broadcast_to(w_1d[None, None, :], shape).copy()
+    rtf_1d = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        N_fg=2,
+        uncleaned_data=fg,
+        pca_map_weights=w_1d,
+        map_weights=w_1d,
+    )
+    rtf_1d_ref = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        N_fg=2,
+        uncleaned_data=fg,
+        pca_map_weights=w_1d_3d,
+        map_weights=w_1d_3d,
+    )
+    _, tf_1d = rtf_1d.measure_mock_transfer(mock, kpar_edges, include_geometric=False)
+    _, tf_1d_ref = rtf_1d_ref.measure_mock_transfer(
+        mock, kpar_edges, include_geometric=False
+    )
+    assert np.allclose(tf_1d, tf_1d_ref, rtol=1e-12)
+
+    # Explicit sightline_weights masks zero-weight pixels cleanly
+    sl_w = np.ones((6, 6), dtype=float)
+    sl_w[:3, :] = 0.0
+    rmat = 0.75 * np.eye(n_ch)
+    rtf_sl = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        R_mat=rmat,
+        mean_center_map=False,
+        sightline_weights=sl_w,
+    )
+    mock_pert = mock.copy()
+    mock_pert[:3, :, :] += 100.0 * rng.normal(size=(3, 6, n_ch))
+    _, tf_sl_a, po_a, pc_a = rtf_sl.measure_mock_transfer(
+        mock, kpar_edges, include_geometric=False, return_power_1d=True
+    )
+    _, tf_sl_b, po_b, pc_b = rtf_sl.measure_mock_transfer(
+        mock_pert, kpar_edges, include_geometric=False, return_power_1d=True
+    )
+    assert np.allclose(po_a, po_b, rtol=1e-12)
+    assert np.allclose(pc_a, pc_b, rtol=1e-12)
+    assert np.allclose(tf_sl_a, 0.75, rtol=1e-12)
+
+    # chi_ch=None: cube already on uniform comoving grid chi_u (auto and cross)
+    mock_u = rng.normal(size=(6, 6, chi_u.size))
+    gal_u = mock_u + 0.3 * rng.normal(size=(6, 6, chi_u.size))
+    rtf_u = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=None,
+        R_mat=0.75 * np.eye(chi_u.size),
+        mean_center_map=False,
+    )
+    _, tf_u_auto = rtf_u.measure_mock_transfer(
+        mock_u, kpar_edges, include_geometric=False
+    )
+    _, tf_u_cross = rtf_u.measure_mock_transfer(
+        mock_u, kpar_edges, mock_data_2=gal_u, include_geometric=False
+    )
+    assert np.allclose(tf_u_auto, 0.75, rtol=1e-12)
+    assert np.allclose(tf_u_cross, 0.75, rtol=1e-12)
+
+    # paint_galaxy_fkp_cube with all-zero random_counts returns raw counts unchanged
+    nu = np.linspace(900e6, 980e6, n_ch)
+    wproj = create_wcs(180.0, 0.0, [6, 6], [0.5, 0.5])
+    xx, yy = np.meshgrid(np.arange(6), np.arange(6), indexing="ij")
+    ra_map, dec_map = wproj.all_pix2world(xx, yy, 0)
+    z_ch = freq_to_redshift(nu)
+    ra_g = ra_map[2:4, 2:4].ravel()
+    dec_g = dec_map[2:4, 2:4].ravel()
+    z_g = np.full(ra_g.size, z_ch[n_ch // 2])
+    raw_counts = paint_galaxy_fkp_cube(ra_g, dec_g, z_g, wproj, nu, shape)
+    zero_rand_counts = paint_galaxy_fkp_cube(
+        ra_g, dec_g, z_g, wproj, nu, shape, random_counts=np.zeros(shape)
+    )
+    assert np.allclose(zero_rand_counts, raw_counts)
+    assert np.isclose(np.sum(zero_rand_counts), ra_g.size)
+
+    # from_stacking when stack has no 3D data cube infers shape from (num_pix_x, num_pix_y, n_ch)
+    stack_nodata = Stacking(
+        nu=nu,
+        wproj=wproj,
+        num_pix_x=6,
+        num_pix_y=6,
+        ra_rand=ra_g,
+        dec_rand=dec_g,
+        z_rand=z_g,
+        filter_map_los=False,
+        auto_set_radecnu_bounds=False,
+        init_box_from_map_data=False,
+    )
+    stack_nodata.data = None
+    rtf_nodata = RadialTransferFunction.from_stacking(
+        stack_nodata, N_fg=2, uncleaned_data=fg
+    )
+    assert rtf_nodata.random_counts is not None
+    assert rtf_nodata.random_counts.shape == shape
+    assert np.allclose(rtf_nodata.random_counts, raw_counts)
+
+
+def test_radial_transfer_on_the_fly_mock_generation_auto_and_cross():
+    """On-the-fly MockSimulation generation (mock_directory=None) for auto & cross modes."""
+    nu = np.linspace(900e6, 980e6, 20)
+    wproj = create_wcs(180.0, 0.0, [6, 6], [0.5, 0.5])
+    shape = (6, 6, nu.size)
+    z_ch = freq_to_redshift(nu)
+    w_hi = np.ones(shape, dtype=float)
+    w_hi[0, :, :] = 0.0  # edge masked pixel to exercise unmask_during_mock
+
+    xx, yy = np.meshgrid(np.arange(6), np.arange(6), indexing="ij")
+    ra_map, dec_map = wproj.all_pix2world(xx, yy, 0)
+
+    ps = MockSimulation(
+        nu=nu,
+        nu_min=float(nu.min()) - 1.0,
+        nu_max=float(nu.max()) + 1.0,
+        wproj=wproj,
+        num_pix_x=6,
+        num_pix_y=6,
+        tracer_bias_2=1.5,
+        flat_sky=True,
+        seed=0,
+        k1dbins=np.linspace(0.03, 0.16, 4),
+    )
+    ps.W_HI = (w_hi > 0).astype(float)
+    ps.w_HI = w_hi.copy()
+    # Provide ra_gal so get_arg_list_for_parallel derives num_discrete_source from ra_gal
+    ps._ra_gal = np.full(80, float(ra_map[3, 3]))
+    ps._dec_gal = np.full(80, float(dec_map[3, 3]))
+    ps._z_gal = np.linspace(float(z_ch.min()), float(z_ch.max()), 80)
+    ps.num_discrete_source = None
+
+    from meer21cm.los import uniform_comoving_grid
+
+    chi_ch = ps.astropy_cosmo_true.comoving_distance(z_ch).value
+    dchi_ch = np.abs(np.gradient(chi_ch))
+    chi_u, dchi_u = uniform_comoving_grid(chi_ch, over=2)
+    kpar_edges = np.linspace(0.03, 0.16, 4)
+
+    # Auto mode, mock_directory=None, unmask_during_mock=True, return_power_1d=False
+    rtf_auto = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        dchi_ch=dchi_ch,
+        R_mat=0.8 * np.eye(nu.size),
+        mean_center_map=False,
+        k1dbins=kpar_edges,
+    )
+    arg_auto = rtf_auto.get_arg_list_for_parallel(
+        ps,
+        [0],
+        type="auto",
+        include_geometric=False,
+        return_power_1d=False,
+        unmask_during_mock=True,
+        upres_transverse=1,
+        upres_radial=1,
+    )[0]
+    res_auto = run_radial_tf_calculation(*arg_auto)
+    assert len(res_auto) == 1
+    assert np.allclose(res_auto[0], 0.8, rtol=1e-10)
+
+    # Cross mode, mock_directory=None, with both tuple and callable discrete_source_dndz
+    rtf_cross = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        dchi_ch=dchi_ch,
+        R_mat=0.7 * np.eye(nu.size),
+        mean_center_map=False,
+        k1dbins=kpar_edges,
+    )
+    z_grid = np.linspace(float(z_ch.min()) - 0.05, float(z_ch.max()) + 0.05, 10)
+    dndz_tuple = (z_grid, np.ones_like(z_grid))
+    for dndz_spec in (dndz_tuple, lambda z: np.ones_like(z)):
+        arg_cross = rtf_cross.get_arg_list_for_parallel(
+            ps,
+            [1],
+            type="cross",
+            include_geometric=False,
+            return_power_1d=True,
+            discrete_source_dndz=dndz_spec,
+            upres_transverse=1,
+            upres_radial=1,
+        )[0]
+        assert arg_cross[0]["num_discrete_source"] == 80
+        res_cross = run_radial_tf_calculation(*arg_cross)
+        assert len(res_cross) == 3
+        finite = np.isfinite(res_cross[0])
+        assert np.any(finite)
+        assert np.allclose(res_cross[0][finite], 0.7, rtol=1e-10)
+
+
+def test_radial_transfer_validation_errors_and_keyerror_attr():
+    """Smoke tests for input validation errors and KeyError-safe ps attribute extraction."""
+    from meer21cm.transfer import paint_galaxy_fkp_cube
+
+    n_ch = 16
+    chi_ch = np.linspace(1500.0, 1700.0, n_ch)
+    chi_u = np.linspace(chi_ch.min(), chi_ch.max(), 32)
+    dchi_u = float(chi_u[1] - chi_u[0])
+    kpar_edges = np.linspace(0.03, 0.20, 4)
+    shape = (4, 4, n_ch)
+    cube = np.ones(shape, dtype=float)
+
+    # paint_galaxy_fkp_cube random_counts shape mismatch
+    nu = np.linspace(900e6, 960e6, n_ch)
+    wproj = create_wcs(0.0, 0.0, [4, 4], [0.5, 0.5])
+    with pytest.raises(ValueError, match="random_counts shape"):
+        paint_galaxy_fkp_cube(
+            [0.0],
+            [0.0],
+            [freq_to_redshift(nu[0])],
+            wproj,
+            nu,
+            shape,
+            random_counts=np.ones((2, 2, n_ch)),
+        )
+
+    # __init__ validation errors
+    with pytest.raises(ValueError, match="N_fg must be non-negative"):
+        RadialTransferFunction(chi_u, dchi_u, chi_ch=chi_ch, N_fg=-1)
+    with pytest.raises(ValueError, match="R_mat must be a square"):
+        RadialTransferFunction(chi_u, dchi_u, chi_ch=chi_ch, R_mat=np.ones((3, 4)))
+    with pytest.raises(ValueError, match="R_mat must have shape"):
+        RadialTransferFunction(chi_u, dchi_u, chi_ch=chi_ch, R_mat=np.eye(n_ch - 2))
+    with pytest.raises(ValueError, match="uncleaned_data must be"):
+        RadialTransferFunction(
+            chi_u, dchi_u, chi_ch=chi_ch, uncleaned_data=np.ones((4, 4, n_ch - 1))
+        )
+
+    # get_cleaned_data without N_fg or R_mat
+    rtf_no_clean = RadialTransferFunction(
+        chi_u, dchi_u, chi_ch=chi_ch, uncleaned_data=cube
+    )
+    with pytest.raises(ValueError, match="Either N_fg or R_mat"):
+        rtf_no_clean.get_cleaned_data()
+
+    # _resolve_cube_weights incompatible shape & _resolve_sightline_weights bad length
+    rtf_bad_w = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        R_mat=np.eye(n_ch),
+        pca_map_weights=np.ones((2, 3)),
+    )
+    with pytest.raises(ValueError, match="incompatible with cube shape"):
+        rtf_bad_w.clean_mock(cube)
+    rtf_bad_sl = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        R_mat=np.eye(n_ch),
+        sightline_weights=np.ones(3),
+    )
+    with pytest.raises(ValueError, match="sightline_weights must have"):
+        rtf_bad_sl.measure_mock_transfer(cube, kpar_edges)
+
+    # clean_mock validation errors
+    rtf = RadialTransferFunction(
+        chi_u, dchi_u, chi_ch=chi_ch, R_mat=np.eye(n_ch), uncleaned_data=cube
+    )
+    with pytest.raises(ValueError, match="mock_data must be"):
+        rtf.clean_mock(np.ones(n_ch))
+    with pytest.raises(ValueError, match="does not match uncleaned_data"):
+        rtf.clean_mock(np.ones((5, 5, n_ch)))
+    rtf_mut = RadialTransferFunction(chi_u, dchi_u, chi_ch=chi_ch, R_mat=np.eye(n_ch))
+    rtf_mut.mock_amplitude = 0.0
+    with pytest.raises(ValueError, match="mock_amplitude must be"):
+        rtf_mut.clean_mock(cube)
+
+    # measure_mock_transfer validation errors
+    with pytest.raises(ValueError, match="kpar_edges must be provided"):
+        rtf.measure_mock_transfer(cube)
+    with pytest.raises(ValueError, match="mock_data_2 shape"):
+        rtf.measure_mock_transfer(cube, kpar_edges, mock_data_2=np.ones((2, 2, n_ch)))
+
+    # set_cleaning_transfer validation errors
+    with pytest.raises(ValueError, match="non-empty 1-D arrays"):
+        rtf.set_cleaning_transfer(np.array([0.1, 0.2]), np.array([0.5]))
+    with pytest.raises(ValueError, match="at least one finite"):
+        rtf.set_cleaning_transfer(np.array([0.1, 0.2]), np.array([np.nan, np.nan]))
+
+    # get_mock_instance_attr_dict tolerates KeyError from a ps property
+    class _KeyErrorPS:
+        @property
+        def wproj(self):
+            raise KeyError("missing")
+
+    attrs = rtf.get_mock_instance_attr_dict(_KeyErrorPS(), seed=3)
+    assert "wproj" not in attrs
+    assert attrs["seed"] == 3
+
+    # get_arg_list_for_parallel without kpar_edges or k1dbins
+    with pytest.raises(ValueError, match="kpar_edges must be provided"):
+        rtf.get_arg_list_for_parallel(_KeyErrorPS(), [0])
+
+    # run_radial_tf_calculation invalid type directly
+    with pytest.raises(ValueError, match="type must be"):
+        run_radial_tf_calculation({}, chi_u, dchi_u, kpar_edges, type="invalid")
