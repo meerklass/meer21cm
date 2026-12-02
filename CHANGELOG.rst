@@ -9,7 +9,14 @@ dev
 * add ``LineOfSightPowerSpectrum`` (``meer21cm.los``): the one-dimensional
   line-of-sight estimator and its transverse-integral model
 * add ``RadialTransferFunction`` and ``radial_transfer`` for the radial window
-  of channel averaging and regridding
+  of channel averaging and regridding, and extend ``RadialTransferFunction``
+  (plus ``radial_cleaning_transfer``, ``paint_galaxy_fkp_cube``, and
+  ``run_radial_tf_calculation``) with mock-injection foreground signal-loss
+  transfer using :math:`R_{m+d}(m+d) - R_d\,d` in both HI × HI and
+  footprint-matched HI × simulated-galaxy cross mode
+  (``from_stacking``, ``mock_amplitude``, ``map_weights``, ``random_counts``,
+  ``cleaning_transfer(zero_dc=True)``, and ``TransferFunction``-consistent
+  defaults)
 * add ``periodic_hann`` and ``taper_values``
 * field-level Kaiser RSD uses the local plane-parallel operator
   :math:`f\,\hat n_i\hat n_j\partial_i u_j`
@@ -19,6 +26,28 @@ dev
   ``MockSimulation.negative_density_handling="rescale"`` or ``"clip"`` and
   reported via ``last_negative_density_info``), preventing clustering amplitude
   blowup under nonlinear high-bias ``rsd_from_field=True`` mocks
+* harden ``Stacking`` (``meer21cm.stack``): fix ``stack_cubelet`` edge cases
+  (``n_nearby=0`` and negative channel indices), add single-pass
+  ``comoving_bin_indices`` / ``rebin_cube``, expose ``stack_rand``,
+  ``stack_rand_weight``, ``stack_valid_mask``, ``s_parallel_mpc``, and bin
+  metadata, support ``symmetrize=True`` and ``stack_weighting="quadratic"`` in
+  correlation mode, and add ``read_rand_cat``, ``from_power_spectrum``, and
+  ``project_1d`` / ``aperture_weights_2d``
+* implement the exact channel-space forward model on ``Stacking``
+  (``model_1d_power``, ``model_3d_stack``, ``model_1d_stack``,
+  ``transverse_window``, ``azimuthal_pixel_window_lag``,
+  ``beam_window_amplitude``, ``discrete_beam_window_amplitude``,
+  ``channel_cross_covariance``, and ``contract_channel_covariance``) supporting
+  :math:`|W_{\rm pix}|^2`, continuous or discrete-grid dish beams, non-separable
+  3D map/galaxy weights, jagged comoving bins, and optional linear cleaning
+  matrices :math:`\mathbb{M}` or empirical ``radial_transfer`` functions
+  :math:`T_{\rm clean}(k_\parallel)`
+* unify shared 1D transverse-projection modelling in ``meer21cm.los_model``
+  (``OneDimPowerModel``, ``azimuthal_pixel_window``, ``beam_window``,
+  ``discrete_beam_window``, ``pixel_window_power``,
+  ``channel_comoving_distances``, ``channel_comoving_widths``, and
+  ``chi_nodes_and_weights``) shared via composition by both
+  ``LineOfSightPowerSpectrum`` and ``Stacking``
 * add ``subtract_cleaned_data`` to ``TransferFunction`` (default ``True``): subtract the
   cleaned data map from each cleaned data + mock map, reducing the mock-to-mock scatter
   without changing the mean transfer function; ``run_tf_calculation_cross`` and
