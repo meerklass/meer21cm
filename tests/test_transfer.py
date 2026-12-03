@@ -11,6 +11,8 @@ from meer21cm import MockSimulation
 from meer21cm.power import PowerSpectrum
 from meer21cm.transfer import (
     TransferFunction,
+    _init_tf_worker,
+    _run_tf_worker_for_seed,
     apply_cleaning_matrix,
     get_cleaning_operator,
     MPCACleaning,
@@ -19,6 +21,8 @@ from meer21cm.transfer import (
     run_tf_calculation_auto,
     run_tf_calculation_cross,
     run_null_test,
+    RadialTransferFunction,
+    radial_transfer,
 )
 import pytest
 from meer21cm.power_ops import fkp_count_field
@@ -58,6 +62,91 @@ def test_analytic_transfer_function():
     assert no_tf_deviation.mean() > tf_deviation.mean()
     assert np.diagonal(wab)[0] < 0.1
     assert np.abs(np.diagonal(wab)[6:].mean() - 1) < 0.01
+
+
+def _los_projector(modes):
+    """R = I - A A^T for real line-of-sight modes."""
+    basis, _ = np.linalg.qr(np.atleast_2d(np.asarray(modes, dtype=float)).T)
+    n_chan = basis.shape[0]
+    return np.eye(n_chan) - basis @ basis.T
+
+
+def _quadrature_response(clean, bin_index):
+    """Power landed in each real-FFT bin by a unit mode at ``bin_index``.
+
+    A cosine and a sine at the same frequency have opposite +k/-k cross terms,
+    so their average is the phase-averaged response of white noise in that bin.
+    DC and Nyquist have only one real mode.
+    """
+    n_chan = clean.shape[0]
+    channel = np.arange(n_chan)
+    n_k = n_chan // 2 + 1
+    angle = 2.0 * np.pi * bin_index * channel / n_chan
+    # DC, and the Nyquist mode when N is even, are single real modes.
+    # For odd N every non-zero real-FFT bin has a distinct negative partner.
+    single_real_mode = bin_index == 0 or (n_chan % 2 == 0 and bin_index == n_chan // 2)
+    modes = (np.cos(angle),) if single_real_mode else (np.cos(angle), np.sin(angle))
+    landed = np.zeros(n_k)
+    injected = 0.0
+    for mode in modes:
+        spectrum = np.fft.rfft(mode)
+        landed += np.abs(np.fft.rfft(clean @ mode)) ** 2
+        injected += np.abs(spectrum[bin_index]) ** 2
+    return landed / injected
+
+
+def test_analytic_transfer_function_white_noise():
+    """White noise keeps the power given by the sum of H over every frequency.
+
+    Removing one cosine keeps half the power at that k_parallel: the cosine
+    part is removed and the sine part remains.
+    """
+    n_chan = 64
+    mode_index = 5
+    channel = np.arange(n_chan)
+    cosine = np.cos(2.0 * np.pi * mode_index * channel / n_chan)
+    coordinate = np.linspace(-1.0, 1.0, n_chan)
+    cases = (
+        _los_projector(cosine),
+        _los_projector(np.vstack([np.ones(n_chan), coordinate, coordinate**2])),
+    )
+    rng = np.random.default_rng(0)
+    n_los = 4000
+    for clean in cases:
+        transfer, window = analytic_transfer_function(clean)
+        assert transfer.shape == (n_chan // 2 + 1,)
+        assert window.shape == (n_chan // 2 + 1, n_chan // 2 + 1)
+        retained = 1.0 / transfer
+        noise = rng.standard_normal((n_los, n_chan))
+        power_in = np.mean(np.abs(np.fft.rfft(noise, axis=-1)) ** 2, axis=0)
+        power_out = np.mean(np.abs(np.fft.rfft(noise @ clean.T, axis=-1)) ** 2, axis=0)
+        assert np.max(np.abs(power_out / power_in - retained)) < 2e-2
+        kept = retained > 1e-8
+        assert np.allclose(window[kept].sum(axis=1), 1.0)
+        for bin_index in range(retained.size):
+            response = _quadrature_response(clean, bin_index)
+            # A fully removed output mode has retained = 0 and an infinite
+            # transfer, so that window row is 0/0. The landed power is zero.
+            predicted = retained * window[:, bin_index]
+            missing = ~np.isfinite(predicted)
+            predicted = np.where(missing, 0.0, predicted)
+            assert np.allclose(response, predicted, atol=1e-10)
+            assert np.allclose(response[missing], 0.0, atol=1e-10)
+
+    odd = 63
+    odd_channel = np.arange(odd)
+    odd_clean = _los_projector(np.cos(2.0 * np.pi * mode_index * odd_channel / odd))
+    odd_transfer, odd_window = analytic_transfer_function(odd_clean)
+    odd_retained = 1.0 / odd_transfer
+    assert odd_retained[mode_index] == pytest.approx(0.5, abs=1e-10)
+    for bin_index in range(odd_retained.size):
+        response = _quadrature_response(odd_clean, bin_index)
+        predicted = odd_retained * odd_window[:, bin_index]
+        assert np.allclose(response, predicted, atol=1e-10)
+
+    retained = 1.0 / analytic_transfer_function(cases[0])[0]
+    assert retained[mode_index] == pytest.approx(0.5, abs=1e-10)
+    assert np.allclose(retained[np.arange(retained.size) != mode_index], 1.0)
 
 
 def test_numerical_transfer_function():
@@ -243,8 +332,8 @@ def test_transfer_worker_argument_contract():
         assert not any(isinstance(item, PowerSpectrum) for item in arg)
     tf.convolve_loaded_mock = True
     auto_arg = tf.get_arg_list_for_parallel_auto([1])[0]
-    assert auto_arg[-7:-3] == (False, None, None, True)
-    assert auto_arg[-3:] == ("HI_mock_", "gal_mock_", "pca")
+    assert auto_arg[-8:-4] == (True, None, None, True)
+    assert auto_arg[-4:] == ("HI_mock_", "gal_mock_", "pca", None)
 
 
 def test_construct_fkp_mock_requires_randoms():
@@ -557,6 +646,328 @@ def test_mock_dilution_reference_power_and_rescale(tmp_path: Path):
     assert not np.allclose(after_diluted, after_plain)
 
 
+def test_subtract_cleaned_data(tmp_path):
+    ps = _tiny_transfer_ps()
+    ps.k1dbins = np.linspace(0.02, 0.3, 6)
+    n_freq = int(ps.nu.size)
+    phase = np.linspace(0.0, 2.0 * np.pi, n_freq)
+    x_grad = np.linspace(-1.0, 1.0, ps.num_pix_x)[:, None, None]
+    y_grad = np.linspace(-1.0, 1.0, ps.num_pix_y)[None, :, None]
+    cube = (1.5 + x_grad + 0.4 * y_grad) * (2.0 + np.cos(phase))
+    saver = MockSimulation(
+        nu=np.asarray(ps.nu, dtype=float),
+        wproj=ps.wproj,
+        num_pix_x=ps.num_pix_x,
+        num_pix_y=ps.num_pix_y,
+        flat_sky=True,
+        seed=0,
+    )
+    saver.data = cube
+    saver._ra_gal = np.array([0.2, -0.3])
+    saver._dec_gal = np.array([0.15, -0.25])
+    saver._z_gal = freq_to_redshift(np.asarray(ps.nu, dtype=float)[[1, -2]])
+    prefix = str(tmp_path) + os.sep
+    saver.save_mock_products(prefix, seed=0)
+
+    rng = np.random.default_rng(3)
+    data = 5.0 * (1.0 + x_grad * y_grad) * np.sin(phase + 0.3) + rng.normal(
+        size=cube.shape
+    )
+    mix = np.eye(n_freq)
+    mix[0, 1] = 0.7
+    mix[1, 0] = -0.4
+
+    def cleaned_power(kind, **kwargs):
+        tf = TransferFunction(
+            ps,
+            N_fg=1,
+            highres_sim=1,
+            upres_transverse=1,
+            upres_radial=1,
+            num_process=1,
+            mock_directory=prefix,
+            uncleaned_data=data,
+            **kwargs,
+        )
+        if kind == "cross":
+            arg = tf.get_arg_list_for_parallel_cross([0], return_power_1d=True)[0]
+            result = run_tf_calculation_cross(*arg)
+        else:
+            arg = tf.get_arg_list_for_parallel_auto([0], return_power_1d=True)[0]
+            result = run_tf_calculation_auto(*arg)
+        power = np.asarray(result[-1])
+        return power[np.isfinite(power)]
+
+    for kind in ("cross", "auto"):
+        # fixed matrix, no mean-centering: R(d + m) - R d is R m exactly
+        fixed = dict(R_mat=mix, mean_center_map=False)
+        mock_only = cleaned_power(kind, project_combined=False, **fixed)
+        combined = cleaned_power(kind, subtract_cleaned_data=False, **fixed)
+        subtracted = cleaned_power(kind, **fixed)
+        assert mock_only.size >= 1
+        assert not np.allclose(combined, mock_only)
+        assert np.allclose(subtracted, mock_only)
+        # matrix found from data + mock: the data cleaned with its own matrix is removed
+        plain = cleaned_power(kind, mean_center_map=True, subtract_cleaned_data=False)
+        with_sub = cleaned_power(kind, mean_center_map=True)
+        assert np.all(np.isfinite(with_sub))
+        assert not np.allclose(plain, with_sub)
+
+    # the dilution is divided out of the difference (cross path only)
+    fixed = dict(R_mat=mix, mean_center_map=False)
+    dilution = np.linspace(0.4, 1.3, n_freq)
+    diluted = cleaned_power("cross", mock_dilution=dilution, **fixed)
+    diluted_mock_only = cleaned_power(
+        "cross", project_combined=False, mock_dilution=dilution, **fixed
+    )
+    assert np.allclose(diluted, diluted_mock_only)
+
+    tf = TransferFunction(ps, N_fg=1, uncleaned_data=data)
+    assert tf.project_combined is True
+    assert tf.subtract_cleaned_data is True
+    assert tf.get_cleaned_data().shape == data.shape
+    assert tf.get_arg_list_for_parallel_cross([0])[0][-1] is not None
+    # nothing to subtract: mock-only projection, flag off, or no data
+    tf.project_combined = False
+    assert tf.get_cleaned_data() is None
+    tf.project_combined = True
+    tf.subtract_cleaned_data = False
+    assert tf.get_cleaned_data() is None
+    assert TransferFunction(ps, N_fg=1).get_cleaned_data() is None
+
+    for arg_func, worker in (
+        (tf.get_arg_list_for_parallel_cross, run_tf_calculation_cross),
+        (tf.get_arg_list_for_parallel_auto, run_tf_calculation_auto),
+    ):
+        arg = list(arg_func([0])[0])
+        names = list(inspect.signature(worker).parameters)
+        arg[names.index("project_combined")] = False
+        arg[names.index("cleaned_data")] = np.zeros_like(data)
+        with pytest.raises(ValueError, match="project_combined"):
+            worker(*arg)
+        arg[names.index("cleaned_data")] = "invalid"
+        with pytest.raises(ValueError, match="auto"):
+            worker(*arg)
+
+    # Direct worker default (cleaned_data="auto") matches TransferFunction defaults
+    tf_direct = TransferFunction(
+        ps,
+        N_fg=1,
+        highres_sim=1,
+        upres_transverse=1,
+        upres_radial=1,
+        num_process=1,
+        mock_directory=prefix,
+        uncleaned_data=data,
+    )
+    for kind, arg_func, worker in (
+        ("cross", tf_direct.get_arg_list_for_parallel_cross, run_tf_calculation_cross),
+        ("auto", tf_direct.get_arg_list_for_parallel_auto, run_tf_calculation_auto),
+    ):
+        full_arg = arg_func([0], return_power_1d=True)[0]
+        from_tf = np.asarray(worker(*full_arg)[-1])
+        # Omitting cleaned_data uses worker default "auto"
+        from_worker_default = np.asarray(worker(*full_arg[:-1])[-1])
+        occ = np.isfinite(from_tf)
+        assert np.allclose(from_worker_default[occ], from_tf[occ])
+        # project_combined=False with default cleaned_data="auto" does not subtract or raise
+        no_proj_arg = list(full_arg[:-1])
+        names = list(inspect.signature(worker).parameters)
+        no_proj_arg[names.index("project_combined")] = False
+        from_auto_false = np.asarray(worker(*no_proj_arg)[-1])
+        expected_mock_only = cleaned_power(kind, project_combined=False)
+        assert np.allclose(
+            from_auto_false[np.isfinite(from_auto_false)], expected_mock_only
+        )
+        # Shared worker initializer runs per seed without mutating shared_args
+        _init_tf_worker(worker, full_arg)
+        from_init = np.asarray(_run_tf_worker_for_seed(0)[-1])
+        assert np.allclose(from_init[occ], from_tf[occ])
+    assert tf_direct.run([], type="cross") == []
+
+
+def test_subtract_cleaned_data_mpca(tmp_path):
+    """With cleaning="mpca", the subtracted cube is uncleaned_data cleaned by mPCA."""
+    ps = _tiny_transfer_ps()
+    ps.k1dbins = np.linspace(0.02, 0.3, 6)
+    n_freq = int(ps.nu.size)
+    phase = np.linspace(0.0, 2.0 * np.pi, n_freq)
+    x_grad = np.linspace(-1.0, 1.0, ps.num_pix_x)[:, None, None]
+    y_grad = np.linspace(-1.0, 1.0, ps.num_pix_y)[None, :, None]
+    saver = MockSimulation(
+        nu=np.asarray(ps.nu, dtype=float),
+        wproj=ps.wproj,
+        num_pix_x=ps.num_pix_x,
+        num_pix_y=ps.num_pix_y,
+        flat_sky=True,
+        seed=0,
+    )
+    saver.data = (1.5 + x_grad + 0.4 * y_grad) * (2.0 + np.cos(phase))
+    saver._ra_gal = np.array([0.2, -0.3])
+    saver._dec_gal = np.array([0.15, -0.25])
+    saver._z_gal = freq_to_redshift(np.asarray(ps.nu, dtype=float)[[1, -2]])
+    prefix = str(tmp_path) + os.sep
+    saver.save_mock_products(prefix, seed=0)
+
+    rng = np.random.default_rng(3)
+    data = 5.0 * (1.0 + x_grad * y_grad) * np.sin(phase + 0.3) + rng.normal(
+        size=saver.data.shape
+    )
+    weights = np.ones_like(data)
+
+    def make_tf(**kwargs):
+        return TransferFunction(
+            ps,
+            N_fg=(1, 1),
+            cleaning="mpca",
+            highres_sim=1,
+            upres_transverse=1,
+            upres_radial=1,
+            num_process=1,
+            mock_directory=prefix,
+            uncleaned_data=data,
+            pca_map_weights=weights,
+            mean_center_map=True,
+            **kwargs,
+        )
+
+    # the cube to subtract is mpca_clean of the data alone, not a PCA cleaning
+    tf = make_tf()
+    expected = mpca_clean(data, 1, 1, weights=weights, mean_center=True)
+    assert np.allclose(tf.get_cleaned_data(), expected)
+    assert not np.allclose(
+        tf.get_cleaned_data(),
+        pca_clean(data, 1, weights=weights, mean_center=True, ignore_nan=True),
+    )
+
+    for arg_func, worker in (
+        ("get_arg_list_for_parallel_cross", run_tf_calculation_cross),
+        ("get_arg_list_for_parallel_auto", run_tf_calculation_auto),
+    ):
+        sub = getattr(make_tf(), arg_func)([0], return_power_1d=True)[0]
+        nosub = getattr(make_tf(subtract_cleaned_data=False), arg_func)(
+            [0], return_power_1d=True
+        )[0]
+        assert sub[-2] == "mpca" and nosub[-1] is None
+        p_sub = np.asarray(worker(*sub)[-1])
+        occ = np.isfinite(p_sub)
+        assert np.count_nonzero(occ) >= 1
+        # the worker's own "auto" default gives the same mPCA-cleaned cube
+        p_auto = np.asarray(worker(*sub[:-1])[-1])
+        assert np.allclose(p_auto[occ], p_sub[occ])
+        # and subtracting it changes the result
+        p_nosub = np.asarray(worker(*nosub)[-1])
+        assert not np.allclose(p_nosub[occ], p_sub[occ])
+
+
+def test_zero_weight_gap_and_nan_channels(tmp_path):
+    ps = _tiny_transfer_ps()
+    ps.k1dbins = np.linspace(0.02, 0.3, 6)
+    n_freq = int(ps.nu.size)
+    gap = 2
+    phase = np.linspace(0.0, 2.0 * np.pi, n_freq)
+    x_grad = np.linspace(-1.0, 1.0, ps.num_pix_x)[:, None, None]
+    y_grad = np.linspace(-1.0, 1.0, ps.num_pix_y)[None, :, None]
+    cube = (1.5 + x_grad + 0.4 * y_grad) * (2.0 + np.cos(phase))
+
+    saver = MockSimulation(
+        nu=np.asarray(ps.nu, dtype=float),
+        wproj=ps.wproj,
+        num_pix_x=ps.num_pix_x,
+        num_pix_y=ps.num_pix_y,
+        flat_sky=True,
+        seed=0,
+    )
+    saver.data = cube
+    saver._ra_gal = np.array([0.2, -0.3])
+    saver._dec_gal = np.array([0.15, -0.25])
+    saver._z_gal = freq_to_redshift(np.asarray(ps.nu, dtype=float)[[1, -2]])
+    prefix = str(tmp_path) + os.sep
+    saver.save_mock_products(prefix, seed=0)
+
+    weights = np.ones_like(cube)
+    weights[:, :, gap] = 0.0
+    ps.W_HI = weights.copy()
+    ps.w_HI = weights.copy()
+    ps.weights_field_1 = weights.copy()
+    ps.weights_grid_1 = weights.copy()
+
+    rng = np.random.default_rng(7)
+    data_zero = 5.0 * (1.0 + x_grad * y_grad) * np.sin(phase + 0.3) + rng.normal(
+        size=cube.shape
+    )
+    data_zero[:, :, gap] = 0.0
+    data_nan = data_zero.copy()
+    data_nan[:, :, gap] = np.nan
+
+    # Direct apply_cleaning_matrix: zero-weight and NaN gaps must not poison active
+    # channels or emit divide-by-zero warnings
+    R_gap = get_pca_matrix(data_zero, 1, weights, True)
+    expected_pca = pca_clean(
+        data_zero, 1, weights=weights, mean_center=True, ignore_nan=True
+    )
+    with np.errstate(divide="raise", invalid="raise"):
+        cleaned_zero = apply_cleaning_matrix(0.0, data_zero, R_gap, weights, True, True)
+        cleaned_nan = apply_cleaning_matrix(0.0, data_nan, R_gap, weights, True, True)
+        cleaned_mock_only = apply_cleaning_matrix(
+            cube, data_nan, R_gap, weights, True, False
+        )
+    assert np.all(np.isfinite(cleaned_zero))
+    assert np.all(np.isfinite(cleaned_nan))
+    assert np.all(np.isfinite(cleaned_mock_only))
+    assert np.allclose(cleaned_zero[:, :, gap], 0.0)
+    assert np.allclose(cleaned_mock_only[:, :, gap], 0.0)
+    assert np.allclose(cleaned_zero, expected_pca)
+    assert np.allclose(cleaned_nan, expected_pca)
+
+    def run_worker(kind, uncleaned, **kwargs):
+        tf = TransferFunction(
+            ps,
+            N_fg=1,
+            highres_sim=1,
+            upres_transverse=1,
+            upres_radial=1,
+            num_process=1,
+            mock_directory=prefix,
+            uncleaned_data=uncleaned,
+            pca_map_weights=weights,
+            mean_center_map=True,
+            **kwargs,
+        )
+        if kind == "cross":
+            arg = tf.get_arg_list_for_parallel_cross([0], return_power_1d=True)[0]
+            return tf, run_tf_calculation_cross(*arg)
+        arg = tf.get_arg_list_for_parallel_auto([0], return_power_1d=True)[0]
+        return tf, run_tf_calculation_auto(*arg)
+
+    tf_zero, cross_zero = run_worker("cross", data_zero)
+    tf_nan, cross_nan = run_worker("cross", data_nan)
+    assert np.allclose(tf_zero.get_cleaned_data(), expected_pca)
+    assert np.allclose(tf_nan.get_cleaned_data(), expected_pca)
+
+    tf_vals_zero = np.asarray(cross_zero[0])
+    tf_vals_nan = np.asarray(cross_nan[0])
+    occ = np.isfinite(tf_vals_zero)
+    assert np.count_nonzero(occ) >= 1
+    assert np.allclose(tf_vals_zero[occ], tf_vals_nan[occ])
+
+    # Zero or NaN in mock_dilution on the flagged channel must not produce NaNs
+    for gap_dil in (0.0, np.nan):
+        dilution = np.ones(n_freq, dtype=float)
+        dilution[gap] = gap_dil
+        _, cross_dil = run_worker("cross", data_zero, mock_dilution=dilution)
+        tf_vals_dil = np.asarray(cross_dil[0])
+        assert np.all(np.isfinite(tf_vals_dil[occ]))
+        assert np.allclose(tf_vals_dil[occ], tf_vals_zero[occ])
+
+    # Auto path: both project_combined=True and project_combined=False (in-place branch)
+    for proj in (True, False):
+        _, auto_res = run_worker("auto", data_zero, project_combined=proj)
+        auto_tf = np.asarray(auto_res[0])
+        assert np.count_nonzero(np.isfinite(auto_tf)) >= 1
+        assert np.all(np.isfinite(auto_res[-1][np.isfinite(auto_res[-2])]))
+
+
 def test_cross_worker_fkp_matches_parent_randoms(tmp_path: Path):
     ps = _tiny_transfer_ps()
     ps.k1dbins = np.linspace(0.02, 0.3, 6)
@@ -707,8 +1118,8 @@ def test_loaded_mock_custom_file_stems(tmp_path: Path):
         hi_stem=hi_stem,
         gal_stem=gal_stem,
     )
-    assert tf.get_arg_list_for_parallel_auto([3])[0][-3:-1] == (hi_stem, gal_stem)
-    assert tf.get_arg_list_for_parallel_cross([3])[0][-3:-1] == (hi_stem, gal_stem)
+    assert tf.get_arg_list_for_parallel_auto([3])[0][-4:-2] == (hi_stem, gal_stem)
+    assert tf.get_arg_list_for_parallel_cross([3])[0][-4:-2] == (hi_stem, gal_stem)
 
 
 def test_loaded_mock_gal_cat_selects_tracer_stem(tmp_path: Path):
@@ -904,3 +1315,177 @@ def test_loaded_cube_mask_is_rebuilt(tmp_path: Path):
     assert mock.map_has_sampling.shape == mock.data.shape
     assert mock.weights_map_pixel.shape == mock.data.shape
     assert mock.map_has_sampling.all()
+
+
+def test_radial_transfer_identity():
+    """No channelisation: the transfer is unity."""
+    chi_u = np.linspace(2272.0, 2868.0, 255)
+    dchi_u = float(chi_u[1] - chi_u[0])
+    k = np.array([0.02, 0.1, 0.3])
+    transfer = radial_transfer(k, chi_u, dchi_u)
+    assert np.allclose(transfer, 1.0)
+
+
+def test_radial_transfer_channel_tophat():
+    """One voxel per channel reproduces the top-hat transfer at low k."""
+    n = 128
+    chi_ch = np.linspace(2272.4, 2867.9, n)
+    dchi_ch = np.full(n, float(np.median(np.diff(chi_ch))))
+    chi_u = np.linspace(chi_ch.min(), chi_ch.max(), 512)
+    dchi_u = float(chi_u[1] - chi_u[0])
+    k = np.array([0.02, 0.05])
+    transfer = radial_transfer(
+        k, chi_u, dchi_u, chi_ch=chi_ch, dchi_ch=dchi_ch, dchi_vox=dchi_ch[0]
+    )
+    expected = np.sinc(k * dchi_ch[0] / 2.0 / np.pi) ** 2
+    assert np.allclose(transfer, expected, rtol=0.05)
+    assert np.all(transfer <= 1.0 + 1e-12)
+    # the transfer decreases with k
+    assert transfer[0] > transfer[1]
+
+
+def test_radial_transfer_cleaning_matrix():
+    """An identity cleaning matrix leaves the transfer unchanged; zero kills it."""
+    n = 32
+    chi_ch = np.linspace(2272.4, 2867.9, n)
+    dchi_ch = np.full(n, float(np.median(np.diff(chi_ch))))
+    chi_u = np.linspace(chi_ch.min(), chi_ch.max(), 200)
+    dchi_u = float(chi_u[1] - chi_u[0])
+    k = np.array([0.05, 0.1])
+    base = radial_transfer(k, chi_u, dchi_u, chi_ch=chi_ch, dchi_ch=dchi_ch)
+    ident = radial_transfer(
+        k, chi_u, dchi_u, chi_ch=chi_ch, dchi_ch=dchi_ch, clean_matrix=np.eye(n)
+    )
+    assert np.allclose(base, ident)
+    zeroed = radial_transfer(
+        k, chi_u, dchi_u, chi_ch=chi_ch, dchi_ch=dchi_ch, clean_matrix=np.zeros((n, n))
+    )
+    assert np.allclose(zeroed, 0.0)
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        (dict(chi_u=np.ones((2, 2)), dchi_u=1.0), "chi_u must be a 1-D array"),
+        (dict(chi_u=np.array([1.0]), dchi_u=1.0), "chi_u must be a 1-D array"),
+        (
+            dict(chi_u=np.array([1.0, 0.0]), dchi_u=1.0),
+            "chi_u must be strictly ascending",
+        ),
+        (
+            dict(chi_u=np.linspace(0.0, 10.0, 8), dchi_u=0.0),
+            "dchi_u must be a positive finite number",
+        ),
+        (
+            dict(chi_u=np.linspace(0.0, 10.0, 8), dchi_u=np.nan),
+            "dchi_u must be a positive finite number",
+        ),
+        (
+            dict(
+                chi_u=np.linspace(0.0, 10.0, 8),
+                dchi_u=1.0,
+                clean_matrix=np.eye(2),
+            ),
+            "clean_matrix requires chi_ch",
+        ),
+        (
+            dict(
+                chi_u=np.linspace(0.0, 10.0, 8),
+                dchi_u=1.0,
+                chi_ch=np.array([1.0]),
+            ),
+            "chi_ch must be a 1-D array",
+        ),
+        (
+            dict(
+                chi_u=np.linspace(0.0, 10.0, 8),
+                dchi_u=1.0,
+                chi_ch=np.array([1.0, 2.0, 3.0]),
+                dchi_ch=np.ones((3, 2)),
+            ),
+            "dchi_ch must have the same size",
+        ),
+        (
+            dict(
+                chi_u=np.linspace(0.0, 10.0, 8),
+                dchi_u=1.0,
+                chi_ch=np.array([1.0, 2.0]),
+                dchi_vox=0.0,
+            ),
+            "dchi_vox must be a positive finite number",
+        ),
+        (
+            dict(
+                chi_u=np.linspace(0.0, 10.0, 8),
+                dchi_u=1.0,
+                chi_ch=np.array([1.0, 2.0]),
+                clean_matrix=np.ones(3),
+            ),
+            "clean_matrix must be a square 2-D array",
+        ),
+        (
+            dict(
+                chi_u=np.linspace(0.0, 10.0, 8),
+                dchi_u=1.0,
+                chi_ch=np.array([1.0, 2.0]),
+                clean_matrix=np.eye(3),
+            ),
+            "clean_matrix must have shape",
+        ),
+    ],
+)
+def test_radial_transfer_function_validation(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        RadialTransferFunction(**kwargs)
+
+
+def test_radial_transfer_function_defaults_and_helpers():
+    chi_u = np.linspace(0.0, 10.0, 20)
+    chi_ch = np.array([3.0, 1.0, 2.0])
+    dchi_ch = np.array([0.3, 0.1, 0.2])
+    radial = RadialTransferFunction(chi_u, 0.05, chi_ch=chi_ch, dchi_ch=dchi_ch)
+    assert np.allclose(radial.chi_ch, np.array([1.0, 2.0, 3.0]))
+    assert np.allclose(radial.dchi_ch, np.array([0.1, 0.2, 0.3]))
+    centres = np.array([1.0, 2.0, 4.0])
+    defaulted = RadialTransferFunction(chi_u, 0.05, chi_ch=centres)
+    assert np.allclose(defaulted.dchi_ch, np.median(np.diff(defaulted.chi_ch)))
+    assert defaulted.dchi_vox == pytest.approx(float(np.median(defaulted.dchi_ch)))
+    identity = RadialTransferFunction(chi_u, 0.05)
+    with pytest.raises(ValueError, match="voxel_grid requires chi_ch"):
+        identity.voxel_grid()
+    with pytest.raises(ValueError, match="values must be sampled on the voxel grid"):
+        radial._channelise(np.zeros(3, dtype=complex))
+    k = np.array([0.05, 0.1])
+    assert np.allclose(radial(k), radial.transfer(k))
+    assert np.allclose(
+        radial_transfer(k, chi_u, 0.05, chi_ch=chi_ch, dchi_ch=dchi_ch),
+        radial.transfer(k),
+    )
+
+
+def test_radial_transfer_zero_taper_is_nan():
+    chi_u = np.linspace(0.0, 10.0, 32)
+    radial = RadialTransferFunction(
+        chi_u, float(chi_u[1] - chi_u[0]), taper=lambda n: np.zeros(n)
+    )
+    assert np.all(np.isnan(radial.transfer(np.array([0.1, 0.2]))))
+
+
+def test_radial_transfer_channel_order_invariant():
+    chi_ch = np.linspace(100.0, 200.0, 16)
+    dchi_ch = np.linspace(1.0, 1.5, 16)
+    chi_u = np.linspace(chi_ch.min(), chi_ch.max(), 64)
+    dchi_u = float(chi_u[1] - chi_u[0])
+    k = np.array([0.02, 0.08])
+    forward = radial_transfer(
+        k, chi_u, dchi_u, chi_ch=chi_ch, dchi_ch=dchi_ch, dchi_vox=0.5
+    )
+    backward = radial_transfer(
+        k,
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch[::-1],
+        dchi_ch=dchi_ch[::-1],
+        dchi_vox=0.5,
+    )
+    assert np.allclose(forward, backward, rtol=1e-12, atol=0.0)
