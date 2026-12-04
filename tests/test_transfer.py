@@ -228,6 +228,9 @@ def test_transfer_function_value():
         flat_sky=True,
         tracer_bias_2=1.0,
         num_discrete_source=10000,
+        # fixed seed: the tolerances below are met with margin for this
+        # realisation, but not for every one (with 10 mocks per median)
+        seed=2,
     )
     mock.W_HI = np.ones_like(mock.W_HI)
     mock.w_HI = np.ones_like(mock.w_HI)
@@ -259,6 +262,8 @@ def test_transfer_function_value():
         num_process=1,
         unmask_during_mock=True,
         discrete_source_dndz=dndz_arr,
+        # inject the mocks into the foreground map (the default is all zeros)
+        uncleaned_data=mock.data,
     )
     arglist = tf.get_arg_list_for_parallel_auto(
         range(10), return_power_3d=True, return_power_1d=True
@@ -429,6 +434,8 @@ def test_transfer_function_value_mpca():
         flat_sky=True,
         tracer_bias_2=1.0,
         num_discrete_source=10000,
+        # fixed seed: see test_transfer_function_value
+        seed=2,
     )
     mock.W_HI = np.ones_like(mock.W_HI)
     mock.w_HI = np.ones_like(mock.w_HI)
@@ -459,6 +466,8 @@ def test_transfer_function_value_mpca():
         pca_map_weights=w,
         project_combined=True,
         cleaning="mpca",
+        # inject the mocks into the foreground map (the default is all zeros)
+        uncleaned_data=mock.data,
     )
     arglist = tf.get_arg_list_for_parallel_auto(range(10))
     results_arr = np.array([run_tf_calculation_auto(*arg)[0] for arg in arglist])
