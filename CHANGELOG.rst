@@ -27,6 +27,12 @@ dev
   functions (breaking default change relative to prior mock-only projection; the 2019
   and 2021 L-band cookbooks explicitly pass ``project_combined=False`` to retain their
   legacy settings)
+* add multiscale PCA (mPCA) foreground cleaning in ``meer21cm.mpca``
+  (``mpca_clean``, ``get_mpca_matrices``, ``apply_mpca_matrices``)
+* add ``cleaning="pca"`` (default) or ``"mpca"`` to ``TransferFunction`` and its worker
+  functions; with ``"mpca"``, ``N_fg=(N_coarse, N_fine)`` and ``R_mat`` is not accepted,
+  and the cube subtracted under ``subtract_cleaned_data`` is cleaned with mPCA as well
+  (new helpers ``get_cleaning_operator``, ``project_cube`` and ``MPCACleaning``)
 
 Fixes
 +++++

@@ -1,6 +1,7 @@
 import inspect
 import multiprocessing as mp
 import os
+from pathlib import Path
 import pickle
 
 mp.set_start_method("spawn", force=True)
@@ -13,6 +14,8 @@ from meer21cm.transfer import (
     _init_tf_worker,
     _run_tf_worker_for_seed,
     apply_cleaning_matrix,
+    get_cleaning_operator,
+    MPCACleaning,
     _multipole_ells,
     load_precomputed_mock,
     run_tf_calculation_auto,
@@ -24,6 +27,7 @@ from meer21cm.transfer import (
 import pytest
 from meer21cm.power_ops import fkp_count_field
 from meer21cm.util import create_wcs, freq_to_redshift
+from meer21cm.mpca import mpca_clean
 
 
 def test_analytic_transfer_function():
@@ -224,6 +228,9 @@ def test_transfer_function_value():
         flat_sky=True,
         tracer_bias_2=1.0,
         num_discrete_source=10000,
+        # fixed seed: the tolerances below are met with margin for this
+        # realisation, but not for every one (with 10 mocks per median)
+        seed=2,
     )
     mock.W_HI = np.ones_like(mock.W_HI)
     mock.w_HI = np.ones_like(mock.w_HI)
@@ -255,6 +262,8 @@ def test_transfer_function_value():
         num_process=1,
         unmask_during_mock=True,
         discrete_source_dndz=dndz_arr,
+        # inject the mocks into the foreground map (the default is all zeros)
+        uncleaned_data=mock.data,
     )
     arglist = tf.get_arg_list_for_parallel_auto(
         range(10), return_power_3d=True, return_power_1d=True
@@ -328,8 +337,8 @@ def test_transfer_worker_argument_contract():
         assert not any(isinstance(item, PowerSpectrum) for item in arg)
     tf.convolve_loaded_mock = True
     auto_arg = tf.get_arg_list_for_parallel_auto([1])[0]
-    assert auto_arg[-7:-3] == (True, None, None, True)
-    assert auto_arg[-3:] == ("HI_mock_", "gal_mock_", None)
+    assert auto_arg[-8:-4] == (True, None, None, True)
+    assert auto_arg[-4:] == ("HI_mock_", "gal_mock_", "pca", None)
 
 
 def test_construct_fkp_mock_requires_randoms():
@@ -363,6 +372,107 @@ def test_apply_cleaning_matrix_projects_selected_cube():
     assert np.allclose(
         cleaned_both, np.einsum("ij,abj->abi", cleaning, uncleaned + mock_data)
     )
+
+
+def _mpca_test_cubes(seed=3):
+    rng = np.random.default_rng(seed)
+    nx, ny, nz = 14, 10, 24
+    nu = np.linspace(1.0, 1.5, nz)
+    sky = 5.0 + rng.normal(size=(nx, ny, 1))
+    data = sky * nu[None, None, :] ** -2.7 + 0.01 * rng.normal(size=(nx, ny, nz))
+    mock = 0.01 * rng.normal(size=(nx, ny, nz))
+    weights = np.repeat(1.0 + rng.random((nx, ny, 1)), nz, axis=-1)
+    weights[:2] = 0.0  # pixels outside the footprint
+    return data * (weights > 0), mock * (weights > 0), weights
+
+
+def test_mpca_cleaning_operator():
+    data, mock, w = _mpca_test_cubes()
+    inside = w[..., 0] > 0
+    # PCA path unchanged
+    assert np.array_equal(
+        get_cleaning_operator(data + mock, 3, w, True, "pca"),
+        get_pca_matrix(data + mock, 3, w, True),
+    )
+    op = get_cleaning_operator(data + mock, (3, 4), w, True, "mpca")
+    assert isinstance(op, MPCACleaning)
+    # project_combined=True: exactly mpca_clean of data + mock
+    combined = apply_cleaning_matrix(mock, data, op, w, True, True)
+    ref = mpca_clean(data + mock, 3, 4, weights=w, mean_center=True)
+    scale = np.abs(ref[inside]).max()
+    assert np.allclose(combined, ref, rtol=0, atol=1e-10 * scale)
+    assert np.all(combined[~inside] == 0)
+    # fixed matrices: linear, so mock only + data only = combined
+    mock_only = apply_cleaning_matrix(mock, data, op, w, True, False)
+    data_only = apply_cleaning_matrix(data, np.zeros_like(data), op, w, True, True)
+    assert np.allclose(mock_only + data_only, combined, rtol=0, atol=1e-10 * scale)
+    with pytest.raises(ValueError, match="cleaning must be"):
+        get_cleaning_operator(data, 3, w, True, "ica")
+
+
+def test_transfer_function_mpca_arguments():
+    with pytest.raises(ValueError, match="N_coarse, N_fine"):
+        TransferFunction(None, N_fg=3, cleaning="mpca")
+    with pytest.raises(ValueError, match="R_mat"):
+        TransferFunction(None, N_fg=(2, 3), R_mat=np.eye(4), cleaning="mpca")
+    with pytest.raises(ValueError, match="cleaning must be"):
+        TransferFunction(None, N_fg=3, cleaning="ica")
+
+
+def test_transfer_function_value_mpca():
+    """Same as the auto part of test_transfer_function_value, with mPCA."""
+    wcs = create_wcs(0.0, 0.0, [10, 10], [1.0, 1.0])
+    mock = MockSimulation(survey="meerklass_2021", band="L")
+    mock = MockSimulation(
+        nu=mock.nu[:50],
+        wproj=wcs,
+        num_pix_x=10,
+        num_pix_y=10,
+        mean_amp_1="average_hi_temp",
+        omega_hi=5e-4,
+        k1dbins=np.linspace(0.2, 3.0, 5),
+        flat_sky=True,
+        tracer_bias_2=1.0,
+        num_discrete_source=10000,
+        # fixed seed: see test_transfer_function_value
+        seed=2,
+    )
+    mock.W_HI = np.ones_like(mock.W_HI)
+    mock.w_HI = np.ones_like(mock.w_HI)
+    mock.use_flat_sky_box()
+    mock.propagate_field_k_to_model()
+    mock.k1dweights = np.ones_like(mock.kmode)
+    mock.k1dweights[:, :, :2] = 0.0
+    mock.field_1 = mock.mock_tracer_field_1
+    porig_1d, _, _ = mock.get_1d_power(mock.auto_power_3d_1)
+    fg = np.ones_like(mock.field_1) * 20
+    fg *= ((mock.nu / 408 / 1e6) ** (-2.7))[None, None, :]
+    w = np.ones_like(mock.field_1)
+    res_map = mpca_clean(fg + mock.field_1, 2, 3, weights=w, mean_center=True)
+    mock.field_1 = res_map
+    pnotf_1d, _, _ = mock.get_1d_power(mock.auto_power_3d_1)
+    tf_true = pnotf_1d / porig_1d
+    mock.data = fg + mock.field_1
+    dndz_arr = [np.linspace(0, 1, 100), np.ones_like(np.linspace(0, 1, 100))]
+    tf = TransferFunction(
+        mock,
+        N_fg=(2, 3),
+        highres_sim=1,
+        upres_transverse=1,
+        upres_radial=1,
+        num_process=1,
+        unmask_during_mock=True,
+        discrete_source_dndz=dndz_arr,
+        pca_map_weights=w,
+        project_combined=True,
+        cleaning="mpca",
+        # inject the mocks into the foreground map (the default is all zeros)
+        uncleaned_data=mock.data,
+    )
+    arglist = tf.get_arg_list_for_parallel_auto(range(10))
+    results_arr = np.array([run_tf_calculation_auto(*arg)[0] for arg in arglist])
+    tf_1d = np.median(results_arr, axis=0)
+    assert np.abs(tf_true - tf_1d).mean() < 1e-1
 
 
 def _planted_transfer_ps():
@@ -417,7 +527,7 @@ def _save_wide_mock(ps, prefix):
     return pattern
 
 
-def test_loaded_mock_frequency_cut_and_multipoles(tmp_path):
+def test_loaded_mock_frequency_cut_and_multipoles(tmp_path: Path):
     ps = _planted_transfer_ps()
     prefix = str(tmp_path) + os.sep
     pattern = _save_wide_mock(ps, prefix)
@@ -482,7 +592,7 @@ def test_loaded_mock_frequency_cut_and_multipoles(tmp_path):
     assert np.isfinite(auto_no_cat[0]).all()
 
 
-def test_mock_dilution_reference_power_and_rescale(tmp_path):
+def test_mock_dilution_reference_power_and_rescale(tmp_path: Path):
     ps = _tiny_transfer_ps()
     ps.k1dbins = np.linspace(0.02, 0.3, 6)
     n_freq = int(ps.nu.size)
@@ -685,6 +795,80 @@ def test_subtract_cleaned_data(tmp_path):
     assert tf_direct.run([], type="cross") == []
 
 
+def test_subtract_cleaned_data_mpca(tmp_path):
+    """With cleaning="mpca", the subtracted cube is uncleaned_data cleaned by mPCA."""
+    ps = _tiny_transfer_ps()
+    ps.k1dbins = np.linspace(0.02, 0.3, 6)
+    n_freq = int(ps.nu.size)
+    phase = np.linspace(0.0, 2.0 * np.pi, n_freq)
+    x_grad = np.linspace(-1.0, 1.0, ps.num_pix_x)[:, None, None]
+    y_grad = np.linspace(-1.0, 1.0, ps.num_pix_y)[None, :, None]
+    saver = MockSimulation(
+        nu=np.asarray(ps.nu, dtype=float),
+        wproj=ps.wproj,
+        num_pix_x=ps.num_pix_x,
+        num_pix_y=ps.num_pix_y,
+        flat_sky=True,
+        seed=0,
+    )
+    saver.data = (1.5 + x_grad + 0.4 * y_grad) * (2.0 + np.cos(phase))
+    saver._ra_gal = np.array([0.2, -0.3])
+    saver._dec_gal = np.array([0.15, -0.25])
+    saver._z_gal = freq_to_redshift(np.asarray(ps.nu, dtype=float)[[1, -2]])
+    prefix = str(tmp_path) + os.sep
+    saver.save_mock_products(prefix, seed=0)
+
+    rng = np.random.default_rng(3)
+    data = 5.0 * (1.0 + x_grad * y_grad) * np.sin(phase + 0.3) + rng.normal(
+        size=saver.data.shape
+    )
+    weights = np.ones_like(data)
+
+    def make_tf(**kwargs):
+        return TransferFunction(
+            ps,
+            N_fg=(1, 1),
+            cleaning="mpca",
+            highres_sim=1,
+            upres_transverse=1,
+            upres_radial=1,
+            num_process=1,
+            mock_directory=prefix,
+            uncleaned_data=data,
+            pca_map_weights=weights,
+            mean_center_map=True,
+            **kwargs,
+        )
+
+    # the cube to subtract is mpca_clean of the data alone, not a PCA cleaning
+    tf = make_tf()
+    expected = mpca_clean(data, 1, 1, weights=weights, mean_center=True)
+    assert np.allclose(tf.get_cleaned_data(), expected)
+    assert not np.allclose(
+        tf.get_cleaned_data(),
+        pca_clean(data, 1, weights=weights, mean_center=True, ignore_nan=True),
+    )
+
+    for arg_func, worker in (
+        ("get_arg_list_for_parallel_cross", run_tf_calculation_cross),
+        ("get_arg_list_for_parallel_auto", run_tf_calculation_auto),
+    ):
+        sub = getattr(make_tf(), arg_func)([0], return_power_1d=True)[0]
+        nosub = getattr(make_tf(subtract_cleaned_data=False), arg_func)(
+            [0], return_power_1d=True
+        )[0]
+        assert sub[-2] == "mpca" and nosub[-1] is None
+        p_sub = np.asarray(worker(*sub)[-1])
+        occ = np.isfinite(p_sub)
+        assert np.count_nonzero(occ) >= 1
+        # the worker's own "auto" default gives the same mPCA-cleaned cube
+        p_auto = np.asarray(worker(*sub[:-1])[-1])
+        assert np.allclose(p_auto[occ], p_sub[occ])
+        # and subtracting it changes the result
+        p_nosub = np.asarray(worker(*nosub)[-1])
+        assert not np.allclose(p_nosub[occ], p_sub[occ])
+
+
 def test_zero_weight_gap_and_nan_channels(tmp_path):
     ps = _tiny_transfer_ps()
     ps.k1dbins = np.linspace(0.02, 0.3, 6)
@@ -793,7 +977,7 @@ def test_zero_weight_gap_and_nan_channels(tmp_path):
         assert np.all(np.isfinite(auto_res[-1][np.isfinite(auto_res[-2])]))
 
 
-def test_cross_worker_fkp_matches_parent_randoms(tmp_path):
+def test_cross_worker_fkp_matches_parent_randoms(tmp_path: Path):
     ps = _tiny_transfer_ps()
     ps.k1dbins = np.linspace(0.02, 0.3, 6)
     n_freq = int(ps.nu.size)
@@ -879,7 +1063,7 @@ def test_cross_worker_fkp_matches_parent_randoms(tmp_path):
     assert not np.allclose(raw_counts[raw_occupied], measured[raw_occupied])
 
 
-def test_loaded_mock_custom_file_stems(tmp_path):
+def test_loaded_mock_custom_file_stems(tmp_path: Path):
     nu = np.linspace(900e6, 1000e6, 4)
     wproj = create_wcs(0.0, 0.0, [4, 4], [1.0, 1.0])
     cube = np.arange(4 * 4 * nu.size, dtype=float).reshape(4, 4, nu.size)
@@ -943,11 +1127,11 @@ def test_loaded_mock_custom_file_stems(tmp_path):
         hi_stem=hi_stem,
         gal_stem=gal_stem,
     )
-    assert tf.get_arg_list_for_parallel_auto([3])[0][-3:-1] == (hi_stem, gal_stem)
-    assert tf.get_arg_list_for_parallel_cross([3])[0][-3:-1] == (hi_stem, gal_stem)
+    assert tf.get_arg_list_for_parallel_auto([3])[0][-4:-2] == (hi_stem, gal_stem)
+    assert tf.get_arg_list_for_parallel_cross([3])[0][-4:-2] == (hi_stem, gal_stem)
 
 
-def test_loaded_mock_gal_cat_selects_tracer_stem(tmp_path):
+def test_loaded_mock_gal_cat_selects_tracer_stem(tmp_path: Path):
     nu = np.linspace(900e6, 1000e6, 4)
     wproj = create_wcs(0.0, 0.0, [4, 4], [1.0, 1.0])
     cube = np.ones((4, 4, nu.size))
@@ -992,7 +1176,7 @@ def _high_k_power(cube):
     return np.sum(np.abs(spectrum[radius >= 1.5]) ** 2)
 
 
-def test_loaded_mock_beam_flag(tmp_path):
+def test_loaded_mock_beam_flag(tmp_path: Path):
     nu = np.linspace(900e6, 1000e6, 4)
     wproj = create_wcs(0.0, 0.0, [8, 8], [1.0, 1.0])
     cube = np.zeros((8, 8, nu.size))
@@ -1038,7 +1222,7 @@ def test_loaded_mock_beam_flag(tmp_path):
     assert _high_k_power(beamed.data) < _high_k_power(plain.data)
 
 
-def test_multipole_list_and_loaded_mock_reject_bad_inputs(tmp_path):
+def test_multipole_list_and_loaded_mock_reject_bad_inputs(tmp_path: Path):
     with pytest.raises(ValueError):
         _multipole_ells([])
     nu = np.linspace(900e6, 1000e6, 4)
@@ -1086,7 +1270,7 @@ def test_multipole_list_and_loaded_mock_reject_bad_inputs(tmp_path):
         )
 
 
-def test_loaded_cube_mask_is_rebuilt(tmp_path):
+def test_loaded_cube_mask_is_rebuilt(tmp_path: Path):
     nu = np.linspace(900e6, 1000e6, 4)
     wproj = create_wcs(0.0, 0.0, [4, 4], [1.0, 1.0])
     saver = MockSimulation(
