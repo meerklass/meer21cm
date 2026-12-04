@@ -1854,20 +1854,26 @@ class LightconeGriddingMixin:
     def _field_to_sky_ngp_particles_wcs(
         self, pos_xyz, mass_in, wproj, num_pix_x, num_pix_y
     ):
-        """WCS ``(n_x, n_y, n_ch)`` particles in pixel × frequency-Hz index space."""
+        """WCS ``(n_x, n_y, n_ch)`` particles in half-cell-shifted pixel × channel index space.
+
+        Astropy pixel ``i`` is centred at coordinate ``i`` and covers
+        ``[i - 0.5, i + 0.5)``, while mesh cell ``i`` covers ``[i, i + 1)``.
+        Half a cell is added on all three axes so pixel and channel centres
+        fall on the mesh-cell centres, with the frequency axis measured in
+        channel units from ``nu[0]`` and one cell per channel.
+        """
         pos_ra, pos_dec, pos_z, _ = self.ra_dec_z_for_coord_in_box(pos_xyz)
         pos_indx_1, pos_indx_2 = radec_to_indx(pos_ra, pos_dec, wproj, to_int=False)
-        pos_indx_z = redshift_to_freq(pos_z) - self.nu.min()
+        # pixel/channel i spans [i-0.5, i+0.5); mesh cell i spans [i, i+1)
+        pos_indx_z = (redshift_to_freq(pos_z) - self.nu[0]) / self.freq_resol
         nxyz = pos_xyz.shape[0]
         pos = np.empty((nxyz, 3), dtype=self.real_dtype)
-        pos[:, 0] = pos_indx_1
-        pos[:, 1] = pos_indx_2
-        pos[:, 2] = pos_indx_z
+        pos[:, 0] = pos_indx_1 + 0.5
+        pos[:, 1] = pos_indx_2 + 0.5
+        pos[:, 2] = pos_indx_z + 0.5
         n_ch = int(self.nu.size)
         box_ndim = np.array([int(num_pix_x), int(num_pix_y), n_ch], dtype=int)
-        box_len = np.array(
-            [float(num_pix_x), float(num_pix_y), float(self.nu.max() - self.nu.min())]
-        )
+        box_len = np.array([float(num_pix_x), float(num_pix_y), float(n_ch)])
         out_shape = (int(num_pix_x), int(num_pix_y), n_ch)
         return pos, np.asarray(mass_in), box_len, box_ndim, out_shape
 
@@ -1887,7 +1893,11 @@ class LightconeGriddingMixin:
         * **WCS** — voxel centres deposited with
           :func:`project_particle_to_regular_grid` (``grid_scheme='nnb'``)
           on the 2D angular raster ``(n_x, n_y, n_ch)`` in WCS pixel ×
-          frequency-Hz index space.
+          channel index space. Pixel ``i`` is centred at coordinate ``i``;
+          coordinates are shifted by half a cell so nearest-neighbour mesh
+          cell ``i`` (covering ``[i, i + 1)``) receives that pixel, with
+          frequencies in channel units from ``nu[0]`` and one cell per
+          channel.
         * **HEALPix** — ``hp.ang2pix`` + :func:`~meer21cm.util.find_ch_id`
           assign integer ``(row, channel)``; those cells are scattered
           with :func:`accumulate_ngp_cells` to ``(n_pix, n_ch)``.
