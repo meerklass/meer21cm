@@ -56,14 +56,15 @@ def _legacy_grid_field_to_sky_map_wcs(
     pos_xyz[:, 2] = np.tile(z_vec, nx * ny)
     pos_ra, pos_dec, pos_z, _ = ps.ra_dec_z_for_coord_in_box(pos_xyz)
     pos_indx_1, pos_indx_2 = radec_to_indx(pos_ra, pos_dec, wproj, to_int=False)
-    pos_indx_z = redshift_to_freq(pos_z) - ps.nu.min()
+    # pixel/channel i spans [i-0.5, i+0.5); mesh cell i spans [i, i+1)
+    pos_indx_z = (redshift_to_freq(pos_z) - ps.nu[0]) / ps.freq_resol
     pos_indx_array = np.empty((nxyz, 3), dtype=ps.real_dtype)
-    pos_indx_array[:, 0] = pos_indx_1
-    pos_indx_array[:, 1] = pos_indx_2
-    pos_indx_array[:, 2] = pos_indx_z
+    pos_indx_array[:, 0] = pos_indx_1 + 0.5
+    pos_indx_array[:, 1] = pos_indx_2 + 0.5
+    pos_indx_array[:, 2] = pos_indx_z + 0.5
     map_bin, _, count_bin = project_particle_to_regular_grid(
         pos_indx_array,
-        np.array([num_pix_x, num_pix_y, ps.nu.max() - ps.nu.min()]),
+        np.array([num_pix_x, num_pix_y, ps.nu.size]),
         np.array([num_pix_x, num_pix_y, ps.nu.size]),
         particle_mass=field.ravel(),
         average=average,
