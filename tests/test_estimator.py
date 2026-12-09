@@ -242,6 +242,8 @@ def test_no_rsd_discrete_mu_yamamoto_matches_global():
     for ell in (0, 2, 4):
         rel = _median_rel_diff(meas_g.P_ell[ell], meas_f.P_ell[ell])
         assert rel < 1e-3, f"ell={ell} median rel diff {rel}"
+
+
 def test_fourier_field_uses_frozen_field_mean():
     field = np.arange(27, dtype=float).reshape(3, 3, 3) + 1.0
     frozen = 2.0
@@ -267,3 +269,105 @@ def test_fourier_field_uses_frozen_field_mean():
     np.testing.assert_allclose(fps.fourier_field_1, expected_1)
     np.testing.assert_allclose(fps.fourier_field_2, expected_2)
     assert not np.allclose(fps.fourier_field_1, default_1)
+
+
+def test_yamamoto_uses_frozen_field_mean():
+    """Yamamoto ell > 0 must use frozen field_mean_1/2 identically to fourier_field."""
+    ndim = (16, 16, 16)
+    box_len = np.array([80.0, 80.0, 80.0])
+    field = _smooth_gaussian_field(ndim, box_len, seed=17) + 5.0
+    k1dbins = np.linspace(0.08, 0.35, 5)
+    frozen = 2.5
+    R = 1.0e5 * float(np.max(box_len))
+    obs = (-0.5 * box_len[0], -0.5 * box_len[1], R)
+
+    fps_g = FieldPowerSpectrum(
+        field,
+        box_len,
+        mean_center_1=True,
+        unitless_1=True,
+        los="global",
+        _skip_specification=True,
+    )
+    fps_g.field_mean_1 = frozen
+    meas_g = fps_g.measure_multipoles(k1dbins=k1dbins, ells=(0, 2, 4))
+
+    fps_y = FieldPowerSpectrum(
+        field,
+        box_len,
+        mean_center_1=True,
+        unitless_1=True,
+        los="endpoint",
+        los_observer=obs,
+        _skip_specification=True,
+    )
+    fps_y.field_mean_1 = frozen
+    meas_y = fps_y.measure_multipoles(k1dbins=k1dbins, ells=(0, 2, 4))
+
+    fps_unfrozen = FieldPowerSpectrum(
+        field,
+        box_len,
+        mean_center_1=True,
+        unitless_1=True,
+        los="endpoint",
+        los_observer=obs,
+        _skip_specification=True,
+    )
+    meas_u = fps_unfrozen.measure_multipoles(k1dbins=k1dbins, ells=(0, 2, 4))
+
+    for ell in (0, 2, 4):
+        rel = _median_rel_diff(meas_y.P_ell[ell], meas_g.P_ell[ell])
+        assert rel < 1e-3, f"ell={ell} frozen Yamamoto vs global rel diff {rel}"
+        rel_unfrozen = _median_rel_diff(meas_y.P_ell[ell], meas_u.P_ell[ell])
+        assert rel_unfrozen > 0.1, f"ell={ell} frozen mean had no effect"
+
+
+def test_yamamoto_with_random_catalogue_auto_and_cross():
+    """Yamamoto auto and cross with field_1_has_random=True match explicit D - alpha R."""
+    ndim = (12, 12, 12)
+    box_len = np.array([60.0, 60.0, 60.0])
+    rng = np.random.default_rng(123)
+    D1 = rng.poisson(3.0, size=ndim).astype(float)
+    R1 = rng.poisson(10.0, size=ndim).astype(float)
+    alpha = float(D1.sum() / R1.sum())
+    F2 = _smooth_gaussian_field(ndim, box_len, seed=19)
+    k1dbins = np.linspace(0.1, 0.4, 5)
+    obs = (10.0, -5.0, 200.0)
+
+    for los in ("firstpoint", "endpoint"):
+        fps_fkp = FieldPowerSpectrum(
+            np.zeros(ndim),
+            box_len,
+            field_2=F2,
+            mean_center_1=True,
+            unitless_1=True,
+            los=los,
+            los_observer=obs,
+            _skip_specification=True,
+        )
+        fps_fkp.field_1_has_random = True
+        fps_fkp.field_1_D = D1
+        fps_fkp.field_1_R = R1
+        fps_fkp.field_1_alpha = alpha
+
+        fps_exp = FieldPowerSpectrum(
+            D1 - alpha * R1,
+            box_len,
+            field_2=F2,
+            mean_center_1=False,
+            unitless_1=False,
+            los=los,
+            los_observer=obs,
+            _skip_specification=True,
+        )
+        for which in ("auto_1", "cross"):
+            m_fkp = fps_fkp.measure_multipoles(
+                which=which, k1dbins=k1dbins, ells=(0, 1, 2, 3, 4)
+            )
+            m_exp = fps_exp.measure_multipoles(
+                which=which, k1dbins=k1dbins, ells=(0, 1, 2, 3, 4)
+            )
+            for ell in (0, 1, 2, 3, 4):
+                np.testing.assert_allclose(
+                    m_fkp.P_ell[ell], m_exp.P_ell[ell], rtol=1e-12, atol=1e-12
+                )

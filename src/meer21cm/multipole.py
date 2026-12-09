@@ -1779,6 +1779,20 @@ class MultipolePowerSpectrum(
             "mean_amp_2",
             "sigma_v_1",
             "sigma_v_2",
+            "sigma_z_1",
+            "sigma_z_2",
+            "fog_profile",
+            "cross_coeff",
+            "backend",
+            "ps_type",
+            "kmin",
+            "kmax",
+            "num_kpoints",
+            "cold",
+            "fiducial_cosmology",
+            "true_cosmology",
+            "flat_sky",
+            "flat_sky_padding",
         ):
             if key in kwargs:
                 continue
@@ -1787,7 +1801,17 @@ class MultipolePowerSpectrum(
             except Exception:
                 continue
             if val is not None:
+                if isinstance(val, dict):
+                    val = val.copy()
                 spec[key] = val
+        if "omega_hi" not in kwargs:
+            omega_hi_raw = getattr(ps, "_omega_hi", None)
+            if omega_hi_raw is not None:
+                spec["omega_hi"] = (
+                    omega_hi_raw.copy()
+                    if isinstance(omega_hi_raw, np.ndarray)
+                    else omega_hi_raw
+                )
         obj = cls(
             field_1=ps.field_1,
             box_len=ps.box_len,

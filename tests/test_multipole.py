@@ -155,6 +155,37 @@ def test_from_power_spectrum_copies_lightcone_state():
     assert got.kaiser_rsd is False
 
 
+def test_from_power_spectrum_forwards_cosmology_and_model_params():
+    """from_power_spectrum preserves omega_hi, cosmologies, FoG, cross_coeff, sigma_z."""
+    from meer21cm.cosmology import get_cosmo_dict
+
+    custom_cosmo = get_cosmo_dict("Planck18")
+    custom_cosmo["As"] = 2.35e-9
+    custom_cosmo["omega_cold"] = 0.28
+    mps = _make_mps(
+        omega_hi=8.5e-4,
+        mean_amp_1="average_hi_temp",
+        true_cosmology=custom_cosmo,
+        fog_profile="gaussian",
+        sigma_v_1=250.0,
+        sigma_z_1=0.01,
+        cross_coeff=0.85,
+        nu=np.linspace(700e6, 780e6, 8),
+    )
+    got = MultipolePowerSpectrum.from_power_spectrum(mps, window="mesh")
+    assert float(got.omega_hi_z_mean) == pytest.approx(8.5e-4)
+    assert got.mean_amp_value(1) == pytest.approx(mps.mean_amp_value(1))
+    assert got.true_cosmology["As"] == pytest.approx(2.35e-9)
+    assert got.true_cosmology["omega_cold"] == pytest.approx(0.28)
+    assert got.fog_profile == "gaussian"
+    assert float(got.sigma_v_1) == pytest.approx(250.0)
+    assert float(got.sigma_z_1) == pytest.approx(0.01)
+    assert float(got.cross_coeff) == pytest.approx(0.85)
+    # Copy must not alias the source cosmology dict
+    got.true_cosmology["As"] = 1.9e-9
+    assert mps.true_cosmology["As"] == pytest.approx(2.35e-9)
+
+
 def test_far_observer_mesh_monopole_matches_get_1d_power():
     mps = _make_mps(kaiser_rsd=False, tracer_bias_1=1.2)
     mps.run_window_matrix()

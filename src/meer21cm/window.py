@@ -172,7 +172,7 @@ def propose_mesh_k_in(
     shells of ``k_in``.  A ``k_in`` that stops below the grid's
     ``max |k|`` (as :func:`~meer21cm.multipole_ops.propose_k_in`'s
     ``1.5 k_max`` often does — the grid reaches
-    :math:`\\sqrt{3}\,k_{\\mathrm{Nyq}}`) assigns every outer mode the
+    :math:`\\sqrt{3}\\,k_{\\mathrm{Nyq}}`) assigns every outer mode the
     constant :math:`P(k_{\\mathrm{in}}[-1])` instead of the falling
     theory.
 

@@ -1097,6 +1097,7 @@ class FieldPowerSpectrum(Specification):
             weights = self.weights_1
             mean_center = self.mean_center_1
             unitless = self.unitless_1
+            field_mean = getattr(self, "field_mean_1", None)
         elif tracer == 2:
             if self.field_2 is None:
                 raise ValueError("field_2 is None")
@@ -1104,10 +1105,15 @@ class FieldPowerSpectrum(Specification):
             weights = self.weights_2
             mean_center = self.mean_center_2
             unitless = self.unitless_2
+            field_mean = getattr(self, "field_mean_2", None)
         else:
             raise ValueError("tracer must be 1 or 2")
         field_r = get_renormed_field(
-            field, weights=weights, mean_center=mean_center, unitless=unitless
+            field,
+            weights=weights,
+            mean_center=mean_center,
+            unitless=unitless,
+            field_mean=field_mean,
         )
         real_dtype = real_dtype_from_array(field_r)
         if weights is None:
