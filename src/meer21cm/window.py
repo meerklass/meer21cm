@@ -166,7 +166,7 @@ def propose_mesh_k_in(
 ) -> NDArray[np.floating]:
     """
     Theory :math:`k_{\\mathrm{in}}` spanning every grid :math:`|k|` the mesh
-    window can couple in.
+    window can couple in, with occupied centroidal Voronoi shells.
 
     :func:`build_mesh_window_matrix` tiles **all** rFFT modes into Voronoi
     shells of ``k_in``.  A ``k_in`` that stops below the grid's
@@ -174,29 +174,205 @@ def propose_mesh_k_in(
     ``1.5 k_max`` often does — the grid reaches
     :math:`\\sqrt{3}\\,k_{\\mathrm{Nyq}}`) assigns every outer mode the
     constant :math:`P(k_{\\mathrm{in}}[-1])` instead of the falling
-    theory.
+    theory, while a naive log grid creates empty low-``k`` shells and
+    1st-order quadrature bias when shells straddle output bin edges.
 
-    Keeps :func:`~meer21cm.multipole_ops.propose_k_in`'s low end and log
-    node density and extends the top to the grid maximum.  The smooth
+    Subdivides each output bin in ``ps.k1dbins`` (plus below-band and
+    high-``k`` tail partitions spanning ``max |k|``), drops empty shells,
+    and places each ``k_in`` node at its occupied-shell mode centroid
+    (weighted by ``ps.k1dweights`` where available, else full-FFT mode
+    multiplicity), pinning the top node at ``max |k|``.  The smooth
     (Hankel) path integrates :math:`k` continuously and should keep
     :func:`~meer21cm.multipole_ops.propose_k_in`.
     """
     from .multipole_ops import propose_k_in
+    from .power_ops import rfft_mode_multiplicity
 
     k1dbins = getattr(ps, "k1dbins", None)
     if k1dbins is None:
         raise ValueError("ps.k1dbins is required for propose_mesh_k_in")
-    base = propose_k_in(k1dbins, n=int(n), low_factor=float(low_factor))
+    k1dbins_np = np.asarray(k1dbins, dtype=float)
+    base = propose_k_in(k1dbins_np, n=int(n), low_factor=float(low_factor))
     k_mode = getattr(ps, "k_mode", None)
     if k_mode is None:
         return base
-    k_grid_max = float(np.max(np.asarray(k_mode, dtype=float))) * 1.001
-    if k_grid_max <= base[-1]:
+
+    km = np.asarray(k_mode, dtype=float).ravel()
+    pos = np.isfinite(km) & (km > 0.0)
+    if not np.any(pos):
         return base
-    n_wide = int(
-        np.ceil(int(n) * np.log(k_grid_max / base[0]) / np.log(base[-1] / base[0]))
+    kp = km[pos]
+
+    box_ndim = getattr(ps, "box_ndim", None)
+    if box_ndim is not None:
+        try:
+            mult = rfft_mode_multiplicity(box_ndim, exclude_dc=True).ravel()
+            wp = mult[pos] if mult.size == km.size else np.ones_like(kp)
+        except Exception:
+            wp = np.ones_like(kp)
+    else:
+        wp = np.ones_like(kp)
+
+    kw_raw = getattr(ps, "k1dweights", None)
+    if kw_raw is not None:
+        kw_flat = np.asarray(kw_raw, dtype=float).ravel()
+        kwp = np.maximum(kw_flat[pos], 0.0) if kw_flat.size == km.size else None
+    else:
+        kwp = None
+
+    k_min_grid = float(np.min(kp))
+    k_max_grid = float(np.max(kp))
+    n_req = max(int(n), 4)
+    n_out = int(k1dbins_np.size) - 1
+    k_lo_out = max(float(k1dbins_np[0]), k_min_grid)
+    k_hi_out = float(k1dbins_np[-1])
+
+    has_below = k_min_grid < float(k1dbins_np[0])
+    has_above = k_max_grid > k_hi_out
+
+    def _cell_centroids(edges: NDArray[np.floating], sub_kp, sub_wp, sub_kwp):
+        n_cells = int(edges.size) - 1
+        if n_cells <= 0 or sub_kp.size == 0:
+            return np.empty(0, dtype=float)
+        idx = np.clip(np.searchsorted(edges, sub_kp, side="right") - 1, 0, n_cells - 1)
+        wsum_all = np.bincount(idx, weights=sub_wp, minlength=n_cells)
+        ksum_all = np.bincount(idx, weights=sub_wp * sub_kp, minlength=n_cells)
+        occ = wsum_all > 0.0
+        if not np.any(occ):
+            return np.empty(0, dtype=float)
+        if sub_kwp is not None:
+            wsum_k1d = np.bincount(idx, weights=sub_kwp, minlength=n_cells)
+            ksum_k1d = np.bincount(idx, weights=sub_kwp * sub_kp, minlength=n_cells)
+            use_k1d = occ & (wsum_k1d > 0.0)
+            out = np.where(
+                use_k1d,
+                ksum_k1d / np.where(use_k1d, wsum_k1d, 1.0),
+                ksum_all / np.where(occ, wsum_all, 1.0),
+            )
+            return out[occ]
+        return (ksum_all / np.where(occ, wsum_all, 1.0))[occ]
+
+    frac_below = 0.08 if has_below else 0.0
+    if has_above:
+        span_in = max(np.log(max(k_hi_out, 1e-12) / max(k_lo_out, 1e-12)), 0.1)
+        span_hi = max(np.log(k_max_grid / max(k_hi_out, 1e-12)), 0.0)
+        frac_above = float(np.clip(0.22 * span_hi / (span_in + span_hi), 0.08, 0.25))
+    else:
+        frac_above = 0.0
+
+    n_below = max(2, int(round(n_req * frac_below))) if has_below else 0
+    n_above_min = max(3, int(round(n_req * frac_above))) if has_above else 0
+    n_mid_tot = max(n_out, n_req - n_below - n_above_min)
+
+    # Mostly uniform sub-bins per output bin plus modest log-width boost at low k
+    k_pos_edges = np.maximum(k1dbins_np, max(k_min_grid * 0.5, 1e-12))
+    dlnk = np.maximum(np.log(k_pos_edges[1:] / k_pos_edges[:-1]), 1e-12)
+    bin_score = 0.75 / max(n_out, 1) + 0.25 * dlnk / float(np.sum(dlnk))
+    sub_per_bin = np.maximum(1, np.floor(n_mid_tot * bin_score).astype(int))
+    rem = int(n_mid_tot - int(np.sum(sub_per_bin)))
+    if rem > 0:
+        order = np.argsort(-(n_mid_tot * bin_score - sub_per_bin))
+        for b_i in order[:rem]:
+            sub_per_bin[b_i] += 1
+
+    lo_mid_chunks: list[NDArray[np.floating]] = []
+    if has_below:
+        lo_mid_chunks.append(
+            np.geomspace(k_min_grid * 0.999, float(k1dbins_np[0]), n_below + 1)[:-1]
+        )
+    for i in range(n_out):
+        m = int(sub_per_bin[i])
+        lo_mid_chunks.append(np.linspace(k1dbins_np[i], k1dbins_np[i + 1], m + 1)[:-1])
+    lo_mid_chunks.append(np.array([k_hi_out], dtype=float))
+    lo_mid_edges = np.concatenate(lo_mid_chunks)
+
+    in_lo_mid = kp < k_hi_out
+    nodes_lo_mid = _cell_centroids(
+        lo_mid_edges,
+        kp[in_lo_mid],
+        wp[in_lo_mid],
+        None if kwp is None else kwp[in_lo_mid],
     )
-    return np.geomspace(float(base[0]), k_grid_max, n_wide)
+
+    pieces = []
+    if nodes_lo_mid.size > 0:
+        pieces.append(nodes_lo_mid)
+
+    if has_above:
+        n_above = max(n_above_min, n_req - int(nodes_lo_mid.size))
+        dk_last = (k1dbins_np[-1] - k1dbins_np[-2]) / max(int(sub_per_bin[-1]), 1)
+        k_first_above = min(k_hi_out + dk_last, 0.5 * (k_hi_out + k_max_grid))
+        if n_above >= 2 and k_first_above < k_max_grid:
+            above_edges = np.concatenate(
+                [
+                    np.array([k_hi_out], dtype=float),
+                    np.geomspace(k_first_above, k_max_grid * 1.0001, n_above),
+                ]
+            )
+        else:
+            above_edges = np.geomspace(k_hi_out, k_max_grid * 1.0001, n_above + 1)
+        in_above = kp >= k_hi_out
+        nodes_above = _cell_centroids(
+            above_edges,
+            kp[in_above],
+            wp[in_above],
+            None if kwp is None else kwp[in_above],
+        )
+        if nodes_above.size > 0:
+            pieces.append(nodes_above)
+
+    if not pieces:
+        return base
+    nodes = np.concatenate(pieces)
+
+    # Pin / append k_max_grid so k_in[-1] >= max(k_mode) without an empty shell
+    if nodes[-1] < k_max_grid:
+        if (k_max_grid - nodes[-1]) < 1e-6 * k_max_grid:
+            nodes[-1] = k_max_grid
+        else:
+            nodes = np.append(nodes, k_max_grid)
+
+    # Light Voronoi centroid refinement (keeps top node at k_max_grid)
+    for _ in range(2):
+        if nodes.size < 2:
+            break
+        edges = np.concatenate(([0.0], 0.5 * (nodes[:-1] + nodes[1:]), [np.inf]))
+        sidx = np.clip(np.searchsorted(edges, kp, side="right") - 1, 0, nodes.size - 1)
+        wsum_all = np.bincount(sidx, weights=wp, minlength=nodes.size)
+        ksum_all = np.bincount(sidx, weights=wp * kp, minlength=nodes.size)
+        occ = wsum_all > 0.0
+        if not np.all(occ):
+            nodes = nodes[occ]
+            continue
+        if kwp is not None:
+            wsum_k1d = np.bincount(sidx, weights=kwp, minlength=nodes.size)
+            ksum_k1d = np.bincount(sidx, weights=kwp * kp, minlength=nodes.size)
+            use_k1d = wsum_k1d > 0.0
+            new_nodes = np.where(
+                use_k1d,
+                ksum_k1d / np.where(use_k1d, wsum_k1d, 1.0),
+                ksum_all / wsum_all,
+            )
+        else:
+            new_nodes = ksum_all / wsum_all
+        new_nodes[-1] = k_max_grid
+        if np.all(np.diff(new_nodes) > 0.0):
+            nodes = new_nodes
+        else:
+            break
+
+    # Final deduplication & occupied-shell check
+    nodes = np.unique(nodes)
+    if nodes.size > 1:
+        edges = np.concatenate(([0.0], 0.5 * (nodes[:-1] + nodes[1:]), [np.inf]))
+        sidx = np.clip(np.searchsorted(edges, kp, side="right") - 1, 0, nodes.size - 1)
+        occ = np.bincount(sidx, minlength=nodes.size) > 0
+        nodes = nodes[occ]
+    if nodes.size == 0:
+        return base
+    if nodes[-1] < k_max_grid:
+        nodes[-1] = k_max_grid
+    return nodes
 
 
 def _warn_truncated_mesh_k_in(ps, k_in: ArrayLike) -> None:
@@ -1848,7 +2024,11 @@ def _execute_mesh_window(
                 acc_cubes[ell] += amp * p3d
                 continue
             binned = (
-                np.bincount(bin_idx[sel], weights=p3d.ravel()[sel], minlength=n_out)
+                np.bincount(
+                    bin_idx[sel],
+                    weights=(p3d.ravel() * k1dweights)[sel],
+                    minlength=n_out,
+                )
                 / w_bin
             )
             rows = slice(i_ell * n_out, (i_ell + 1) * n_out)

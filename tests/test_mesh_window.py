@@ -1410,3 +1410,149 @@ def test_beam_ylm_diagonal_correction_quadrupole_nonzero():
     )
     assert (0, 0) in corr and (2, 0) in corr
     assert float(np.max(np.abs(corr[(2, 0)]))) > 0.0
+
+
+def test_mesh_window_nonbinary_k1dweights_matches_direct_convolution():
+    """build_mesh_window_matrix must apply non-binary k1dweights in numerator and denominator."""
+    from meer21cm.power_ops import rfft_mode_multiplicity
+
+    ndim = (16, 16, 16)
+    blen = (120.0, 120.0, 120.0)
+    weights = _mask(ndim, blen, sigma_perp=40.0, sigma_para=30.0)
+    fps = FieldPowerSpectrum(
+        np.ones(ndim, dtype="f8"),
+        blen,
+        weights_1=weights,
+        los="endpoint",
+        los_observer=np.array([-60.0, -60.0, 100.0], dtype=float),
+        _skip_specification=True,
+    )
+    fps.k1dbins = np.linspace(0.06, 0.28, 6)
+    rng = np.random.default_rng(7)
+    rand_w = rng.uniform(0.2, 3.0, size=fps.k_mode.shape)
+    rand_w[0, 0, 0] = 0.0
+    k_in = np.geomspace(0.04, float(np.max(fps.k_mode)), 18)
+    theory_nodes = _theory_grid(k_in)
+
+    for kw in (rfft_mode_multiplicity(ndim, exclude_dc=True), rand_w):
+        fps.k1dweights = kw
+        mat = build_mesh_window_matrix(
+            fps, k_in, ells=ELLS, weights=weights, mode_scale=None
+        )
+        model = mat.apply({0: theory_nodes})
+        direct = _direct_mesh_model(fps, weights, k_in, theory_nodes)
+        for ell in ELLS:
+            scale = max(float(np.nanmax(np.abs(direct[0]))), 1.0)
+            assert np.allclose(
+                model[ell], direct[ell], rtol=1e-8, atol=1e-8 * scale
+            ), f"ell={ell}: non-binary k1dweights mismatch"
+
+
+def test_mesh_window_thin_box_anisotropic_cuts_exact():
+    """Thin box with harsh Nyquist+DC and wedge cuts: mesh W_{ell,0} tracks exact 3D avg."""
+    from scipy.special import eval_legendre
+
+    from meer21cm.window import propose_mesh_k_in
+
+    ndim = (10, 18, 48)
+    blen = (500.0, 900.0, 400.0)
+    fps = FieldPowerSpectrum(
+        np.ones(ndim, dtype="f8"),
+        blen,
+        weights_1=np.ones(ndim, dtype="f8"),
+        los="endpoint",
+        los_observer=np.array([0.0, 0.0, 1.0e8], dtype=float),
+        _skip_specification=True,
+    )
+    fps.k1dbins = np.linspace(0.02, 0.18, 9)
+    slicer = get_nd_slicer()
+    nyq = np.ones_like(fps.k_mode, dtype=float)
+    for i in range(3):
+        nyq *= (np.abs(fps.k_vec[i])[slicer[i]] <= 0.5 * fps.k_nyquist[i]).astype(float)
+    nyq[0, :, :] = 0.0
+    nyq[:, 0, :] = 0.0
+    nyq[:, :, 0] = 0.0
+    kperp = np.asarray(fps.k_perp, dtype=float)[:, :, None]
+    kpara = np.abs(np.asarray(fps.k_para, dtype=float))[None, None, :]
+    wedge = nyq * (kpara >= 2.0 * kperp).astype(float)
+
+    p3d_iso = _theory_grid(fps.k_mode, k0=0.05, amp=1.0e4, index=1.5)
+    mu_z = fps.mu_mode
+    for kw in (nyq, wedge):
+        fps.k1dweights = kw
+        k_in = propose_mesh_k_in(fps, n=64)
+        mat = build_mesh_window_matrix(
+            fps, k_in, ells=ELLS, weights=fps.weights_1, renorm_weights=fps.weights_1
+        )
+        pred = mat.apply({0: _theory_grid(mat.k_in, k0=0.05, amp=1.0e4, index=1.5)})
+        p0_ex, _, nm = bin_3d_to_1d(p3d_iso, fps.k_mode, fps.k1dbins, weights=kw)
+        valid = nm > 0
+        p0_s = np.maximum(np.abs(p0_ex), 1e-30)
+        for ell in ELLS:
+            ex, _, _ = bin_3d_to_1d(
+                p3d_iso * (2 * ell + 1) * eval_legendre(ell, mu_z),
+                fps.k_mode,
+                fps.k1dbins,
+                weights=kw,
+            )
+            rel_p0 = np.abs(pred[ell] - ex)[valid] / p0_s[valid]
+            rel_sig = np.abs(pred[ell] - ex)[valid] / np.maximum(
+                np.abs(ex)[valid], p0_s[valid]
+            )
+            tol_p0 = 1.0e-3 if ell == 0 else 5.0e-3
+            assert (
+                float(np.nanmedian(rel_p0)) < tol_p0
+            ), f"ell={ell}: med rel_p0={np.nanmedian(rel_p0):.4e}"
+            assert (
+                float(np.nanmedian(rel_sig)) < 1.0e-3
+            ), f"ell={ell}: med rel_sig={np.nanmedian(rel_sig):.4e}"
+
+
+def test_propose_mesh_k_in_occupied_shells_and_quadrature():
+    """propose_mesh_k_in eliminates empty Voronoi shells and stays accurate on thin boxes."""
+    from meer21cm.window import propose_mesh_k_in
+
+    for ndim, blen, kbins in [
+        ((24, 24, 24), (300.0, 300.0, 300.0), np.linspace(0.03, 0.20, 8)),
+        ((11, 23, 55), (600.0, 1200.0, 500.0), np.linspace(0.02, 0.20, 10)),
+    ]:
+        fps = FieldPowerSpectrum(
+            np.ones(ndim, dtype="f8"),
+            blen,
+            los="endpoint",
+            los_observer=np.array([0.0, 0.0, 1.0e8], dtype=float),
+            _skip_specification=True,
+        )
+        fps.k1dbins = kbins
+        fps.k1dweights = np.ones_like(fps.k_mode, dtype=float)
+        fps.k1dweights[0, 0, 0] = 0.0
+        kp = np.asarray(fps.k_mode, dtype=float).ravel()
+        kp = kp[kp > 0]
+        for n_req in (24, 60):
+            k_in = propose_mesh_k_in(fps, n=n_req)
+            assert np.all(np.diff(k_in) > 0)
+            assert k_in[-1] >= float(np.max(kp))
+            edges = np.concatenate(([0.0], 0.5 * (k_in[:-1] + k_in[1:]), [np.inf]))
+            sidx = np.clip(
+                np.searchsorted(edges, kp, side="right") - 1, 0, len(k_in) - 1
+            )
+            counts = np.bincount(sidx, minlength=len(k_in))
+            assert int(np.sum(counts == 0)) == 0
+        # Piecewise-constant Voronoi quadrature error on k^-2 at n=60
+        k_in = propose_mesh_k_in(fps, n=60)
+        edges = np.concatenate(([0.0], 0.5 * (k_in[:-1] + k_in[1:]), [np.inf]))
+        km = np.asarray(fps.k_mode, dtype=float)
+        sidx = np.clip(
+            np.searchsorted(edges, km.ravel(), side="right") - 1, 0, len(k_in) - 1
+        )
+        p_in = (k_in / 0.05) ** (-2.0)
+        p_pw = p_in[sidx].reshape(km.shape)
+        p_pw[0, 0, 0] = 0.0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            p_ex = np.where(km > 0, (km / 0.05) ** (-2.0), 0.0)
+        b_pw, _, nm = bin_3d_to_1d(p_pw, km, kbins, weights=fps.k1dweights)
+        b_ex, _, _ = bin_3d_to_1d(p_ex, km, kbins, weights=fps.k1dweights)
+        valid = nm > 0
+        assert (
+            float(np.nanmax(np.abs(b_pw[valid] - b_ex[valid]) / b_ex[valid])) < 5.0e-3
+        )

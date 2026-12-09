@@ -184,6 +184,45 @@ def get_vec_mode(vecarr):
     return result
 
 
+def rfft_mode_multiplicity(box_ndim, exclude_dc=True):
+    """
+    Exact full-FFT multiplicity weights on an ``rfftn`` Fourier grid.
+
+    In ``np.fft.rfftn`` of a real array with shape ``box_ndim``, modes on
+    the ``k_last == 0`` plane (and ``k_last == k_Nyq`` when ``box_ndim[-1]``
+    is even) appear directly without a dropped negative-``k_last`` partner,
+    whereas interior ``k_last > 0`` modes each represent a conjugate pair
+    ``(+k, -k)`` in the full ``fftn`` grid. Weighting self-paired planes by
+    ``0.5`` and interior modes by ``1.0`` makes weighted averages over the
+    ``rfftn`` grid identical to unweighted averages over the full ``fftn``
+    grid, eliminating the ``k_z = 0`` double-counting that otherwise leaks
+    monopole power into :math:`P_2` and :math:`P_4`.
+
+    Parameters
+    ----------
+    box_ndim : sequence of int
+        Real-space grid shape ``(N_0, ..., N_{d-1})``.
+    exclude_dc : bool, default True
+        If True, set the DC mode ``(0, ..., 0)`` weight to ``0.0``.
+
+    Returns
+    -------
+    weights : np.ndarray
+        Multiplicity array of shape ``(*box_ndim[:-1], box_ndim[-1] // 2 + 1)``.
+    """
+    ndim = tuple(int(n) for n in box_ndim)
+    if len(ndim) == 0 or any(n <= 0 for n in ndim):
+        raise ValueError(f"box_ndim must be positive integers, got {box_ndim!r}")
+    rfft_shape = (*ndim[:-1], ndim[-1] // 2 + 1)
+    weights = np.ones(rfft_shape, dtype=float)
+    weights[..., 0] = 0.5
+    if ndim[-1] % 2 == 0:
+        weights[..., -1] = 0.5
+    if exclude_dc:
+        weights[(0,) * len(ndim)] = 0.0
+    return weights
+
+
 def fkp_count_field(data_counts, random_counts):
     """
     Count field :math:`F = D - \\alpha R` with :math:`\\alpha = \\sum D / \\sum R`.

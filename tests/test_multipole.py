@@ -468,3 +468,70 @@ def test_taper_plus_beam_uses_cic_then_t_kernels():
     oms_ngp = np.asarray(kw_ngp["out_mode_scale"], dtype=float)
     assert np.allclose(oms_ngp, w_mas2)
     assert not np.allclose(oms_ngp, 1.0)
+
+
+def test_multipole_smooth_window_wires_k1dweights_and_w_zero():
+    """MultipolePowerSpectrum(window='smooth') matches predict_windowed_multipoles."""
+    from meer21cm.multipole import SmoothWindowEstimator, predict_windowed_multipoles
+    from meer21cm.util import get_nd_slicer
+
+    ndim = (16, 16, 16)
+    blen = (200.0, 200.0, 200.0)
+    xs = [np.linspace(-1.0, 1.0, n) for n in ndim]
+    xx, yy, zz = np.meshgrid(*xs, indexing="ij")
+    w_sel = np.exp(-1.2 * (xx**2 + 0.6 * yy**2 + 0.4 * zz**2))
+
+    mps = MultipolePowerSpectrum(
+        field_1=np.ones(ndim, dtype="f8"),
+        box_len=blen,
+        weights_grid_1=w_sel,
+        los="endpoint",
+        los_observer=_FAR_OBS,
+        kaiser_rsd=True,
+        tracer_bias_1=1.5,
+        window="smooth",
+        window_ells=ELLS,
+        n_k_in=40,
+    )
+    mps.k1dbins = np.linspace(0.05, 0.18, 6)
+    slicer = get_nd_slicer()
+    kw = (
+        (np.abs(mps.k_vec[0]) <= 0.35 * mps.k_nyquist[0])[slicer[0]]
+        * (np.abs(mps.k_vec[1]) <= 0.35 * mps.k_nyquist[1])[slicer[1]]
+        * (np.abs(mps.k_vec[2]) <= 0.50 * mps.k_nyquist[2])[slicer[2]]
+    ).astype(float)
+    kw[0, :, :] = 0.0
+    kw[:, 0, :] = 0.0
+    kw[:, :, 0] = 0.0
+    mps.k1dweights = kw
+
+    # Survey-free from_power_spectrum must not crash on counts_in_box or square weights_grid_1
+    swe = SmoothWindowEstimator.from_power_spectrum(mps, tracer="hi", ells=ELLS)
+    assert np.allclose(swe.weights_hi, w_sel)
+    assert swe.weights_grid_1 is None
+
+    mps.run_window_matrix()
+    pred_mps = mps.model_multipoles["P_ell"]
+
+    ref = predict_windowed_multipoles(
+        mps,
+        continuous="smooth",
+        k_in=mps.k_in_window,
+        ells=ELLS,
+        los="endpoint",
+        los_observer=_FAR_OBS,
+        k1dbins=mps.k1dbins,
+        k1dweights=kw,
+        weights_hi=w_sel,
+        W_zero="excess",
+        nmu=mps.theory_nmu,
+    )
+    for ell in ELLS:
+        assert np.allclose(pred_mps[ell], ref["P_ell"][ell], rtol=1e-10, atol=1e-10)
+
+    # Changing k1dweights must change the rebuilt smooth matrix
+    mps.k1dweights = np.ones_like(kw)
+    mps.k1dweights[0, 0, 0] = 0.0
+    mps.run_window_matrix()
+    pred_nocut = mps.model_multipoles["P_ell"]
+    assert not np.allclose(pred_mps[2], pred_nocut[2])

@@ -1391,3 +1391,61 @@ def test_gen_random_poisson_galaxy_error():
         ValueError, match="dndz weights are zero everywhere in the survey range"
     ):
         ps.gen_random_poisson_galaxy(dndz=lambda z: -np.ones(len(z)))
+
+
+def test_rfft_mode_multiplicity_matches_full_fftn_and_zeros_cubic_p2():
+    """rfft_mode_multiplicity matches full-FFT sums and eliminates cubic kz=0 P2 leakage."""
+    from scipy.special import eval_legendre
+
+    from meer21cm.power_ops import (
+        get_k_vector,
+        get_vec_mode,
+        rfft_mode_multiplicity,
+    )
+
+    for ndim in [(8, 10, 12), (7, 9, 11)]:
+        w = rfft_mode_multiplicity(ndim, exclude_dc=True)
+        assert w.shape == (ndim[0], ndim[1], ndim[2] // 2 + 1)
+        assert w[0, 0, 0] == 0.0
+        assert float(np.sum(w)) == pytest.approx((int(np.prod(ndim)) - 1) / 2.0)
+
+        w_dc = rfft_mode_multiplicity(ndim, exclude_dc=False)
+        assert w_dc[0, 0, 0] == 0.5
+        assert float(np.sum(w_dc)) == pytest.approx(int(np.prod(ndim)) / 2.0)
+
+        # Weighted rfftn average of an even function equals unweighted full-fftn average
+        resol = (10.0, 12.0, 8.0)
+        k_rfft = get_k_vector(ndim, resol)
+        km_r = get_vec_mode(k_rfft)
+        mu_r = np.where(
+            km_r > 0, k_rfft[2][None, None, :] / np.where(km_r > 0, km_r, 1.0), 0.0
+        )
+        f_r = km_r**2 + 3.0 * eval_legendre(2, mu_r) + 5.0 * eval_legendre(4, mu_r)
+        avg_rfft = float(np.sum(w * f_r) / np.sum(w))
+
+        k_full = [2.0 * np.pi * np.fft.fftfreq(n, d=d) for n, d in zip(ndim, resol)]
+        km_f = get_vec_mode(k_full)
+        mu_f = np.where(
+            km_f > 0, k_full[2][None, None, :] / np.where(km_f > 0, km_f, 1.0), 0.0
+        )
+        f_f = km_f**2 + 3.0 * eval_legendre(2, mu_f) + 5.0 * eval_legendre(4, mu_f)
+        mask_f = km_f > 0
+        avg_fftn = float(np.mean(f_f[mask_f]))
+        assert avg_rfft == pytest.approx(avg_fftn, rel=1e-13, abs=1e-13)
+
+    # Cubic box: exact Hermitian multiplicity eliminates monopole -> P2 leakage
+    ndim_c = (16, 16, 16)
+    k_c = get_k_vector(ndim_c, (10.0, 10.0, 10.0))
+    km_c = get_vec_mode(k_c)
+    mu_c = np.where(
+        km_c > 0, k_c[2][None, None, :] / np.where(km_c > 0, km_c, 1.0), 0.0
+    )
+    w_mult = rfft_mode_multiplicity(ndim_c, exclude_dc=True)
+    w_raw = np.ones_like(w_mult)
+    w_raw[0, 0, 0] = 0.0
+    shell = (km_c >= 0.08) & (km_c < 0.22)
+    l2 = 5.0 * eval_legendre(2, mu_c)
+    mean_mult = float(np.sum((w_mult * l2)[shell]) / np.sum(w_mult[shell]))
+    mean_raw = float(np.sum((w_raw * l2)[shell]) / np.sum(w_raw[shell]))
+    assert abs(mean_mult) < 1e-14
+    assert abs(mean_raw) > 0.05

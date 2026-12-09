@@ -1458,3 +1458,74 @@ def test_continuous_window_matrix_taper_periodic_box():
             P_disc_model[ell][m]
         )
         assert np.median(rel) < 0.12, "ell=%d median rel=%s" % (ell, np.median(rel))
+
+
+def test_discrete_shell_identity_thin_box_tilted_los_kaiser():
+    """Thin anisotropic box + wedge cut + tilted LOS: identity W matches exact 3D Kaiser avg."""
+    from scipy.special import eval_legendre
+
+    from meer21cm.power_ops import bin_3d_to_1d
+    from meer21cm.spherical import unit_khat_from_k_vec
+    from meer21cm.util import get_nd_slicer
+
+    ndim = (12, 20, 48)
+    blen = (600.0, 1000.0, 450.0)
+    dvec = np.array([1.0, 2.0, 3.0], dtype=float)
+    dvec = dvec / np.linalg.norm(dvec)
+    origin = 0.5 * np.asarray(blen) - 1.0e8 * dvec
+
+    fps = FieldPowerSpectrum(
+        np.ones(ndim, dtype="f8"),
+        blen,
+        los="endpoint",
+        los_observer=origin,
+        _skip_specification=True,
+    )
+    fps.k1dbins = np.linspace(0.02, 0.18, 9)
+    slicer = get_nd_slicer()
+    w = np.ones_like(fps.k_mode, dtype=float)
+    for i in range(3):
+        w *= (np.abs(fps.k_vec[i])[slicer[i]] <= 0.5 * fps.k_nyquist[i]).astype(float)
+    w[0, :, :] = 0.0
+    w[:, 0, :] = 0.0
+    w[:, :, 0] = 0.0
+    kperp = np.asarray(fps.k_perp, dtype=float)[:, :, None]
+    kpara = np.abs(np.asarray(fps.k_para, dtype=float))[None, None, :]
+    w = w * (kpara >= 2.0 * kperp).astype(float)
+
+    b, f = 1.5, 0.85
+    k_in = np.geomspace(0.008, 0.30, 160)
+    pm_in = 1.0e4 * (k_in / 0.05) ** (-1.5)
+    p_in = {
+        0: (b**2 + 2.0 * b * f / 3.0 + f**2 / 5.0) * pm_in,
+        2: (4.0 * b * f / 3.0 + 4.0 * f**2 / 7.0) * pm_in,
+        4: (8.0 * f**2 / 35.0) * pm_in,
+    }
+    shell = fps.multipole_bin_index_map(
+        k1dbins=fps.k1dbins, k1dweights=w, los="endpoint"
+    )
+    mat = build_discrete_shell_window_matrix(
+        shell, k_in=k_in, ells=(0, 2, 4), continuous="identity", n_k_eval=256
+    )
+    pred = mat.apply(p_in)
+
+    khx, khy, khz = unit_khat_from_k_vec(fps.k_vec)
+    mu_true = khx * dvec[0] + khy * dvec[1] + khz * dvec[2]
+    km = np.asarray(fps.k_mode, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pm_3d = np.where(km > 0, 1.0e4 * (km / 0.05) ** (-1.5), 0.0)
+    p3d = (b + f * mu_true**2) ** 2 * pm_3d
+    for ell in (0, 2, 4):
+        ex, _, nm = bin_3d_to_1d(
+            p3d * (2 * ell + 1) * eval_legendre(ell, mu_true),
+            km,
+            fps.k1dbins,
+            weights=w,
+        )
+        valid = nm > 0
+        rel = np.abs(pred[ell][valid] - ex[valid]) / np.maximum(
+            np.abs(ex[valid]), 1e-30
+        )
+        assert (
+            float(np.nanmedian(rel)) < 3.0e-3
+        ), f"ell={ell}: med rel={np.nanmedian(rel):.4e}"

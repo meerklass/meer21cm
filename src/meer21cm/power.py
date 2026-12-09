@@ -44,6 +44,7 @@ from .power_ops import (
     get_vec_mode,
     get_x_vector,
     power_weights_renorm,
+    rfft_mode_multiplicity,
     step_window_attenuation,
 )
 from .util import (
@@ -92,6 +93,7 @@ __all__ = [
     "minimum_enclosing_box_of_lightcone",
     "omega_hi_to_average_temp",
     "power_weights_renorm",
+    "rfft_mode_multiplicity",
     "project_particle_to_regular_grid",
     "radec_to_indx",
     "real_dtype_from_array",

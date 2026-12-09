@@ -525,12 +525,17 @@ class SmoothWindowEstimator:
         # pixel data (e.g. survey-free simulation boxes) never trigger the
         # ``counts_in_box`` computation when ``weights_hi`` is given.
         weights_hi = kwargs.pop("weights_hi", None)
+        used_weights_1_fallback = False
         if weights_hi is None:
             weights_hi = getattr(ps, "weights_field_1", None)
         if weights_hi is None:
-            weights_hi = getattr(ps, "counts_in_box", None)
+            try:
+                weights_hi = getattr(ps, "counts_in_box", None)
+            except (TypeError, ValueError, AttributeError):
+                weights_hi = None
         if weights_hi is None:
             weights_hi = getattr(ps, "weights_1", None)
+            used_weights_1_fallback = weights_hi is not None
         selection_mask = kwargs.pop(
             "selection_mask",
             None if weights_hi is None else (np.asarray(weights_hi) > 0),
@@ -575,7 +580,10 @@ class SmoothWindowEstimator:
             weights_hi=weights_hi,
             selection_mask=selection_mask,
             weights_grid_1=kwargs.pop(
-                "weights_grid_1", getattr(ps, "weights_grid_1", None)
+                "weights_grid_1",
+                None
+                if used_weights_1_fallback
+                else getattr(ps, "weights_grid_1", None),
             ),
             weights_grid_2=kwargs.pop(
                 "weights_grid_2", getattr(ps, "weights_grid_2", None)
@@ -1437,23 +1445,65 @@ class MultipolePowerSpectrum(
             renorm_weights=self._renorm_weights(),
         )
 
+    def _make_smooth_window_estimator(
+        self, n_window_bins: int = 1000
+    ) -> SmoothWindowEstimator:
+        """Build a configured :class:`SmoothWindowEstimator` for this object."""
+        k_mode = getattr(self, "k_mode", None)
+        k_fund = None
+        if k_mode is not None:
+            kpos = np.asarray(k_mode, dtype=float)
+            kpos = kpos[np.isfinite(kpos) & (kpos > 0)]
+            if kpos.size:
+                k_fund = float(np.min(kpos))
+        k1dbins_out = np.asarray(self.k1dbins, dtype=float)
+        k1dbins_window = propose_k1dbins_window(
+            k1dbins_out, k_min=k_fund, n=int(n_window_bins)
+        )
+        w_field = getattr(self, "weights_field_1", None)
+        w_ren = self._renorm_weights()
+        w_hi = w_ren if w_field is None else np.asarray(w_field, dtype=float) * w_ren
+        return SmoothWindowEstimator.from_power_spectrum(
+            self,
+            ells=self.window_ells,
+            weights_hi=w_hi,
+            weights_grid_1=None,
+            k1dbins_window=k1dbins_window,
+            k1dbins_out=k1dbins_out,
+            los=self.los,
+            los_observer=getattr(self, "los_observer", None),
+            wide_angle=self.wide_angle,
+        )
+
     def _fill_window_columns(self, columns=None) -> DiscreteShellWindowMatrix:
         """Build (a chunk of) the mesh or smooth window matrix."""
         k_in = self._resolve_k_in()
-        ells = self.window_ells
         if self.window_kind == "smooth":
-            swe = SmoothWindowEstimator.from_power_spectrum(
-                self,
-                ells=ells,
-                wide_angle=self.wide_angle,
-            )
             if columns is not None:
                 raise ValueError(
                     "smooth window has no mesh columns; use run_window_matrix() "
                     "or SmoothWindowEstimator.get_arg_list_for_seeds"
                 )
+            swe = self._make_smooth_window_estimator()
             swe.accumulate([swe.run_one(0)])
-            return swe.build_window_matrix(k_in, continuous="smooth")
+            shell = self.multipole_bin_index_map(
+                k1dbins=self.k1dbins,
+                k1dweights=self.k1dweights,
+                los=self.los,
+            )
+            w_zero = _excess_zero_mode_window_power(swe)
+            box_volume = float(np.prod(np.asarray(self.box_len, dtype=float)))
+            build_kw: dict[str, Any] = dict(
+                shell_map=shell,
+                continuous="smooth",
+                W_zero=w_zero,
+                box_volume=box_volume,
+                n_k_eval=128,
+            )
+            ms = self._window_mode_scale()
+            if ms is not None:
+                build_kw["mode_scale"] = ms
+            return swe.build_window_matrix(k_in, **build_kw)
         kw = self._mesh_operator_kwargs()
         return build_mesh_window_matrix(self, k_in, columns=columns, **kw)
 
@@ -1633,9 +1683,7 @@ class MultipolePowerSpectrum(
             Map with :func:`run_window_column`.
         """
         if self.window_kind == "smooth":
-            swe = SmoothWindowEstimator.from_power_spectrum(
-                self, ells=self.window_ells, wide_angle=self.wide_angle
-            )
+            swe = self._make_smooth_window_estimator()
             return swe.get_arg_list_for_seeds([0])
 
         chunks = self._chunk_mesh_columns(n_chunks)
