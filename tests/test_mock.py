@@ -933,6 +933,52 @@ def test_kaiser_source_density_rejects_unknown_field():
         mock.get_mock_kaiser_field_k("galaxy")
 
 
+@pytest.mark.parametrize("density", ["gaussian", "lognormal"])
+def test_kaiser_local_los_tilted_far_observer_gaussian_and_lognormal(density):
+    """At far tilted LOS, LPP Kaiser equals f*(k_hat.n_hat)^2*delta_r mode-by-mode."""
+    from meer21cm.spherical import unit_khat_from_k_vec
+    from meer21cm.util import redshift_to_freq
+
+    n_tilt = np.array([1.0, 2.0, 3.0], dtype=float)
+    n_tilt /= np.linalg.norm(n_tilt)
+    box_len = np.array([400.0, 400.0, 400.0])
+    box_ndim = np.array([21, 21, 21])  # odd avoids self-conjugate Nyquist planes
+    obs = 1.0e8 * float(np.max(box_len)) * n_tilt - 0.5 * box_len
+
+    mock = MockSimulation(
+        nu=np.linspace(redshift_to_freq(1.1), redshift_to_freq(0.8), 16),
+        density=density,
+        kaiser_rsd=True,
+        rsd_from_field=True,
+        parallel_plane=False,
+        sigma_v_1=0.0,
+        tracer_bias_1=1.5,
+        mean_amp_1=1.0,
+        seed=29,
+        precision=True,
+        model_k_from_field=True,
+        include_beam=[False, False],
+        include_sky_sampling=[False, False],
+        compensate=[False, False],
+    )
+    mock.box_len = box_len
+    mock.box_ndim = box_ndim
+    mock.box_origin = obs
+    mock.los_observer = obs
+    mock.propagate_field_k_to_model()
+
+    delta_r = mock.mock_tracer_field_1_r / mock.tracer_bias_1
+    delta_r_k = np.fft.rfftn(delta_r, norm="forward")
+    got = mock.mock_kaiser_field_k_tracer_1
+    khx, khy, khz = unit_khat_from_k_vec(mock.k_vec)
+    mu_tilt = khx * n_tilt[0] + khy * n_tilt[1] + khz * n_tilt[2]
+    expected = float(mock.f_growth_true) * (mu_tilt**2) * delta_r_k
+    expected[0, 0, 0] = 0.0
+
+    scale = float(np.max(np.abs(expected)))
+    assert float(np.max(np.abs(got - expected))) / scale < 1e-6
+
+
 def test_positive_density_for_poisson_modes_and_edges():
     from meer21cm.mock import positive_density_for_poisson
 

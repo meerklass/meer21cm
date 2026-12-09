@@ -371,3 +371,141 @@ def test_yamamoto_with_random_catalogue_auto_and_cross():
                 np.testing.assert_allclose(
                     m_fkp.P_ell[ell], m_exp.P_ell[ell], rtol=1e-12, atol=1e-12
                 )
+
+
+def test_yamamoto_tilted_constant_los_matches_exact_legendre():
+    """Tilted constant LOS (not aligned with z) matches exact Legendre 3D cubes for ell=0..4."""
+    from scipy.special import eval_legendre
+
+    from meer21cm.spherical import unit_khat_from_k_vec
+
+    ndim = (16, 16, 16)
+    box_len = np.array([80.0, 80.0, 80.0])
+    V = float(np.prod(box_len))
+    n_tilt = np.array([1.0, 2.0, 3.0], dtype=float)
+    n_tilt /= np.linalg.norm(n_tilt)
+    obs = 1.0e8 * float(np.max(box_len)) * n_tilt - 0.5 * box_len
+
+    xs = [(np.arange(n) + 0.5) * (L / n) for n, L in zip(ndim, box_len)]
+    xx, yy, zz = np.meshgrid(*xs, indexing="ij")
+    f1 = (
+        np.cos(2 * np.pi * xx / box_len[0] + 0.2)
+        + 0.7 * np.cos(2 * np.pi * (2 * yy / box_len[1] + zz / box_len[2]) - 0.5)
+        + 0.4
+        * np.cos(
+            2 * np.pi * (xx / box_len[0] - 2 * yy / box_len[1] + 2 * zz / box_len[2])
+        )
+    )
+    # Spatially shifted second field so Im(F1 F2*) is nonzero for odd cross poles
+    sx, sy, sz = 5.3, -3.7, 8.1
+    f2 = (
+        np.cos(2 * np.pi * (xx - sx) / box_len[0] + 0.2)
+        + 0.7
+        * np.cos(
+            2 * np.pi * (2 * (yy - sy) / box_len[1] + (zz - sz) / box_len[2]) - 0.5
+        )
+        + 0.4
+        * np.cos(
+            2
+            * np.pi
+            * (
+                (xx - sx) / box_len[0]
+                - 2 * (yy - sy) / box_len[1]
+                + 2 * (zz - sz) / box_len[2]
+            )
+        )
+    )
+
+    fps_fp = FieldPowerSpectrum(
+        f1,
+        box_len,
+        field_2=f2,
+        los="firstpoint",
+        los_observer=obs,
+        _skip_specification=True,
+    )
+    fps_ep = FieldPowerSpectrum(
+        f1,
+        box_len,
+        field_2=f2,
+        los="endpoint",
+        los_observer=obs,
+        _skip_specification=True,
+    )
+    khx, khy, khz = unit_khat_from_k_vec(fps_fp.k_vec)
+    mu = khx * n_tilt[0] + khy * n_tilt[1] + khz * n_tilt[2]
+    F1, F2 = fps_fp.fourier_field_1, fps_fp.fourier_field_2
+    p_auto = np.real(F1 * np.conj(F1)) * V
+    p_cross_re = np.real(F1 * np.conj(F2)) * V
+    p_cross_im = np.imag(F1 * np.conj(F2)) * V
+    scale_a = float(np.max(np.abs(p_auto)))
+    scale_c = float(np.max(np.abs(F1 * np.conj(F2)) * V))
+
+    for ell in (0, 1, 2, 3, 4):
+        leg = (2 * ell + 1) * eval_legendre(ell, mu)
+        ref_a = np.zeros_like(p_auto) if (ell % 2) else leg * p_auto
+        ref_c = leg * (p_cross_im if (ell % 2) else p_cross_re)
+        for fps in (fps_fp, fps_ep):
+            err_a = float(np.max(np.abs(fps.multipole_power_3d(ell, "auto_1") - ref_a)))
+            err_c = float(np.max(np.abs(fps.multipole_power_3d(ell, "cross") - ref_c)))
+            assert err_a / scale_a < 1e-7, (fps.los, "auto", ell, err_a / scale_a)
+            assert err_c / scale_c < 1e-7, (fps.los, "cross", ell, err_c / scale_c)
+        if ell % 2:
+            assert float(np.max(np.abs(ref_c))) / scale_c > 0.1
+
+
+@pytest.mark.parametrize("density", ["gaussian", "lognormal"])
+def test_yamamoto_far_observer_lpp_kaiser_matches_global(density):
+    """LPP linear Kaiser box at far observer: Yamamoto converges to global PP on ell=0,2,4."""
+    from meer21cm import MockSimulation
+    from meer21cm.util import get_nd_slicer, redshift_to_freq
+
+    box_len = np.array([400.0, 400.0, 400.0])
+    box_ndim = np.array([25, 25, 25])
+    obs = np.array([-0.5 * box_len[0], -0.5 * box_len[1], 1.0e5 * box_len[2]])
+    nu = np.linspace(redshift_to_freq(1.1), redshift_to_freq(0.8), 16)
+    mock = MockSimulation(
+        nu=nu,
+        density=density,
+        kaiser_rsd=True,
+        rsd_from_field=True,
+        parallel_plane=False,
+        sigma_v_1=0.0,
+        tracer_bias_1=1.5,
+        mean_amp_1=1.0,
+        seed=13,
+        precision=True,
+        model_k_from_field=True,
+        include_beam=[False, False],
+        include_sky_sampling=[False, False],
+        compensate=[False, False],
+    )
+    mock.box_len = box_len
+    mock.box_ndim = box_ndim
+    mock.box_origin = obs
+    mock.los_observer = obs
+    mock.propagate_field_k_to_model()
+    mock.field_1 = mock.mock_tracer_field_1
+    mock.weights_1 = np.ones(box_ndim, dtype=float)
+
+    slicer = get_nd_slicer()
+    w = np.ones_like(mock.k_mode, dtype=float)
+    for i in range(3):
+        w = w * (np.abs(mock.k_vec[i])[slicer[i]] <= 0.5 * mock.k_nyquist[i])
+    w[0, 0, 0] = 0.0
+    k1dbins = np.linspace(0.03, float(0.5 * np.min(mock.k_nyquist)), 6)
+
+    mock.los = "global"
+    meas_g = mock.measure_multipoles(
+        which="auto_1", k1dbins=k1dbins, k1dweights=w, ells=(0, 2, 4)
+    )
+    mock.los = "endpoint"
+    meas_e = mock.measure_multipoles(
+        which="auto_1", k1dbins=k1dbins, k1dweights=w, ells=(0, 1, 2, 3, 4)
+    )
+    for ell in (0, 2, 4):
+        rel = _median_rel_diff(meas_e.P_ell[ell], meas_g.P_ell[ell])
+        assert rel < 1e-4, f"{density} ell={ell} rel diff {rel}"
+    p0_scale = float(np.nanmax(np.abs(meas_e.P_ell[0])))
+    for ell in (1, 3):
+        assert float(np.nanmax(np.abs(meas_e.P_ell[ell]))) < 1e-4 * p0_scale

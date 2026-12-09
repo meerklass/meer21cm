@@ -1051,7 +1051,12 @@ class MockSimulation(PowerSpectrum):
         u_k = np.asarray(-1j, dtype=complex_dtype) * kvecoverk2 * delta_k[None]
         u_r = np.array(
             [
-                np.fft.irfftn(u_k[i], s=mock_field.shape, norm="forward")
+                np.fft.irfftn(
+                    u_k[i],
+                    s=mock_field.shape,
+                    axes=tuple(range(mock_field.ndim)),
+                    norm="forward",
+                )
                 for i in range(3)
             ]
         ).astype(real_dtype, copy=False)
@@ -1202,7 +1207,12 @@ class MockSimulation(PowerSpectrum):
                 self.deltav_to_deltar(sigma_v), kmode=self.kmode, mumode=mumode
             )
             delta_k *= fog
-            delta_x = np.fft.irfftn(delta_k, s=delta_x.shape, norm="forward")
+            delta_x = np.fft.irfftn(
+                delta_k,
+                s=delta_x.shape,
+                axes=tuple(range(delta_x.ndim)),
+                norm="forward",
+            )
         return np.asarray(delta_x, dtype=self.real_dtype)
 
     @property
