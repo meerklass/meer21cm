@@ -1556,3 +1556,376 @@ def test_propose_mesh_k_in_occupied_shells_and_quadrature():
         assert (
             float(np.nanmax(np.abs(b_pw[valid] - b_ex[valid]) / b_ex[valid])) < 5.0e-3
         )
+
+
+def _bruteforce_pair_sum_window_matrix(
+    fps, k_in, w1, w2, ells_out, ells_in, los, inv_d_for_odd_in=False
+):
+    """Literal O(N^2) real-space pair sum reference for W_{ell i, ell' j}."""
+    from scipy.special import eval_legendre
+
+    from meer21cm.spherical import los_distances_from_observer
+
+    shape = tuple(int(n) for n in w1.shape)
+    n_grid = int(np.prod(shape))
+    R = float(power_weights_renorm(w1, w2))
+    wA, wB = (w1, w2) if los == "firstpoint" else (w2, w1)
+    sigma_los = 1.0 if los == "firstpoint" else -1.0
+
+    xhat = np.stack([np.asarray(c, dtype=float).ravel() for c in fps.los_xhat], axis=-1)
+    inv_d_flat = None
+    if inv_d_for_odd_in:
+        dist = los_distances_from_observer(fps.x_vec, fps.los_observer).ravel()
+        inv_d_flat = np.where(dist > 0.0, 1.0 / np.where(dist > 0.0, dist, 1.0), 0.0)
+
+    idx_x = np.stack(
+        np.meshgrid(*[np.arange(n) for n in shape], indexing="ij"), axis=-1
+    ).reshape(-1, 3)
+    dk = 2.0 * np.pi / np.asarray(fps.box_len, dtype=float)
+    rfft_k = np.stack(
+        np.meshgrid(*[np.asarray(c, dtype=float) for c in fps.k_vec], indexing="ij"),
+        axis=-1,
+    ).reshape(-1, 3)
+    k_norm = np.linalg.norm(rfft_k, axis=-1)
+    khat_flat = np.zeros_like(rfft_k)
+    nz_k = k_norm > 0
+    khat_flat[nz_k] = rfft_k[nz_k] / k_norm[nz_k, None]
+    rfft_n = np.rint(rfft_k / dk[None, :]).astype(int)
+
+    # Full 3D k-grid for exact Hermitian Fourier representation of each shell
+    full_k_axes = [
+        2.0 * np.pi * np.fft.fftfreq(n, d=L / n) for n, L in zip(shape, fps.box_len)
+    ]
+    full_k = np.stack(np.meshgrid(*full_k_axes, indexing="ij"), axis=-1).reshape(-1, 3)
+    full_knorm = np.linalg.norm(full_k, axis=-1)
+    full_khat = np.zeros_like(full_k)
+    nz_f = full_knorm > 0
+    full_khat[nz_f] = full_k[nz_f] / full_knorm[nz_f, None]
+    full_n = np.rint(full_k / dk[None, :]).astype(int)
+
+    dx = idx_x[:, None, :] - idx_x[None, :, :]
+    phase_q = np.exp(
+        2j * np.pi * np.einsum("ijc,qc->ijq", dx, full_n / np.asarray(shape)[None, :])
+    )
+    phase_k = np.exp(
+        -2j * np.pi * np.einsum("ijc,kc->ijk", dx, rfft_n / np.asarray(shape)[None, :])
+    )
+
+    k_in_np = np.asarray(k_in, dtype=float)
+    edges = np.concatenate(([0.0], 0.5 * (k_in_np[:-1] + k_in_np[1:]), [np.inf]))
+    n_in = len(k_in_np)
+    n_out = len(fps.k1dbins) - 1
+    out = np.zeros((len(ells_out) * n_out, len(ells_in) * n_in), dtype=float)
+
+    wA_f = wA.ravel()
+    wB_f = wB.ravel()
+    w_pair_base = np.outer(wA_f, wB_f) / n_grid
+    w_pair_invd = (
+        np.outer(wA_f * inv_d_flat, wB_f) / n_grid if inv_d_for_odd_in else w_pair_base
+    )
+    mu_ak = xhat @ khat_flat.T
+    mu_aq = xhat @ full_khat.T
+
+    for j_ep, ellp in enumerate(ells_in):
+        leg_q = eval_legendre(ellp, mu_aq)
+        if ellp > 0:
+            leg_q[:, ~nz_f] = 0.0
+        w_pair = w_pair_invd if (inv_d_for_odd_in and (ellp % 2 == 1)) else w_pair_base
+        # Hermitian odd factor matches irfftn convention
+        eta = (1j * sigma_los) if (ellp % 2 == 1) else 1.0
+        for j in range(n_in):
+            sel = (full_knorm >= edges[j]) & (full_knorm < edges[j + 1])
+            if not np.any(sel):
+                continue
+            xi_ij = np.einsum(
+                "iq,ijq->ij",
+                leg_q[:, sel],
+                phase_q[:, :, sel],
+            ) * (eta / n_grid)
+            xi_ij = np.real(xi_ij)
+            c_ij = w_pair * xi_ij
+            c_ik = np.einsum("ij,ijk->ik", c_ij, phase_k)
+            for i_e, ell in enumerate(ells_out):
+                leg_k = eval_legendre(ell, mu_ak)
+                s_k = np.sum(leg_k * c_ik, axis=0)
+                part = (sigma_los * np.imag(s_k)) if (ell % 2 == 1) else np.real(s_k)
+                p3d = ((2 * ell + 1) * R * part).reshape(fps.k_mode.shape)
+                p1d, _, _ = bin_3d_to_1d(
+                    p3d, fps.k_mode, fps.k1dbins, weights=fps.k1dweights
+                )
+                out[i_e * n_out : (i_e + 1) * n_out, j_ep * n_in + j] = p1d
+    return out
+
+
+def test_mesh_window_multi_ell_matches_bruteforce_pair_sum():
+    """All 25 (ell, ell') in {0..4}^2 blocks match literal O(N^2) pair sum for cross & auto."""
+    rng = np.random.default_rng(123)
+    ndim = (5, 5, 5)
+    blen = (50.0, 55.0, 60.0)
+    w1 = rng.uniform(0.1, 1.5, size=ndim)
+    w2 = rng.uniform(0.2, 1.8, size=ndim)
+    obs = np.array([-18.0, 22.0, 75.0], dtype=float)  # close tilted observer
+
+    fps = FieldPowerSpectrum(
+        np.ones(ndim, dtype="f8"),
+        blen,
+        weights_1=w1,
+        weights_2=w2,
+        los="endpoint",
+        los_observer=obs,
+        _skip_specification=True,
+    )
+    fps.k1dbins = np.linspace(0.08, 0.36, 4)
+    kw = np.ones_like(fps.k_mode, dtype=float)
+    kw[0, 0, 0] = 0.0
+    fps.k1dweights = kw
+    k_in = np.linspace(0.11, 0.42, 4)
+    ells = (0, 1, 2, 3, 4)
+
+    mats_cross = {}
+    for los in ("firstpoint", "endpoint"):
+        mat = build_mesh_window_matrix(
+            fps,
+            k_in,
+            weights=w1,
+            weights_2=w2,
+            ells=ells,
+            ells_in=ells,
+            los=los,
+            wide_angle=False,
+        )
+        ref = _bruteforce_pair_sum_window_matrix(
+            fps, k_in, w1, w2, ells, ells, los, inv_d_for_odd_in=False
+        )
+        scale = max(float(np.max(np.abs(ref))), 1.0)
+        np.testing.assert_allclose(mat.matrix, ref, rtol=1e-12, atol=1e-12 * scale)
+        mats_cross[los] = mat
+
+    # Cross tracer-swap symmetry: firstpoint(w1, w2) == (-1)^ell endpoint(w2, w1) for even ell'
+    mat_ep_swap = build_mesh_window_matrix(
+        fps,
+        k_in,
+        weights=w2,
+        weights_2=w1,
+        ells=ells,
+        ells_in=(0, 2, 4),
+        los="endpoint",
+        wide_angle=False,
+    )
+    mat_fp_even = build_mesh_window_matrix(
+        fps,
+        k_in,
+        weights=w1,
+        weights_2=w2,
+        ells=ells,
+        ells_in=(0, 2, 4),
+        los="firstpoint",
+        wide_angle=False,
+    )
+    n_out = len(fps.k1dbins) - 1
+    for i_e, ell in enumerate(ells):
+        sign = -1.0 if (ell % 2) else 1.0
+        sl = slice(i_e * n_out, (i_e + 1) * n_out)
+        np.testing.assert_allclose(
+            mat_fp_even.matrix[sl],
+            sign * mat_ep_swap.matrix[sl],
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+
+def test_mesh_window_wide_angle_per_voxel_inv_d_and_chunking():
+    """wide_angle=True matches per-voxel 1/d(x) brute-force + chunking + binned 3D cubes."""
+    from meer21cm.wide_angle import power_spectrum_odd_wide_angle_matrix
+    from meer21cm.window import (
+        accumulate_mesh_window_cubes,
+        accumulate_mesh_window_matrices,
+    )
+
+    rng = np.random.default_rng(77)
+    ndim = (5, 5, 5)
+    blen = (50.0, 55.0, 60.0)
+    w1 = rng.uniform(0.1, 1.5, size=ndim)
+    w2 = rng.uniform(0.2, 1.8, size=ndim)
+    obs = np.array([-18.0, 22.0, 75.0], dtype=float)
+
+    fps = FieldPowerSpectrum(
+        np.ones(ndim, dtype="f8"),
+        blen,
+        weights_1=w1,
+        weights_2=w2,
+        los="endpoint",
+        los_observer=obs,
+        _skip_specification=True,
+    )
+    fps.k1dbins = np.linspace(0.08, 0.36, 4)
+    kw = np.ones_like(fps.k_mode, dtype=float)
+    kw[0, 0, 0] = 0.0
+    fps.k1dweights = kw
+    k_in = np.linspace(0.11, 0.42, 4)
+    ells_out = (0, 1, 2, 3, 4)
+    ells_in = (0, 2, 4)
+    ells_wa_full = (0, 1, 2, 3, 4, 5)
+    theory_ells = {
+        0: 1.0e3 * (k_in / 0.15) ** (-1.4),
+        2: 4.0e2 * (k_in / 0.15) ** (-1.2),
+        4: 8.0e1 * (k_in / 0.15) ** (-1.0),
+    }
+
+    for los in ("firstpoint", "endpoint"):
+        mat = build_mesh_window_matrix(
+            fps,
+            k_in,
+            weights=w1,
+            weights_2=w2,
+            ells=ells_out,
+            ells_in=ells_in,
+            los=los,
+            wide_angle=True,
+        )
+        assert mat.ells_in == ells_in
+        # Brute-force with per-voxel wA/d(x) for odd ell', resummed by M_WA(d=1)
+        ref_raw = _bruteforce_pair_sum_window_matrix(
+            fps, k_in, w1, w2, ells_out, ells_wa_full, los, inv_d_for_odd_in=True
+        )
+        m_wa = power_spectrum_odd_wide_angle_matrix(
+            k_in, ells_in=ells_in, ells_out=ells_wa_full, d=1.0, los=los
+        )
+        ref_resum = ref_raw @ m_wa
+        scale = max(float(np.max(np.abs(ref_resum))), 1.0)
+        np.testing.assert_allclose(
+            mat.matrix, ref_resum, rtol=1e-12, atol=1e-12 * scale
+        )
+
+        # Column-parallel chunks summed + resummed match serial exactly
+        part1 = build_mesh_window_matrix(
+            fps,
+            k_in,
+            weights=w1,
+            weights_2=w2,
+            ells=ells_out,
+            ells_in=ells_in,
+            los=los,
+            wide_angle=True,
+            columns=[0, 1],
+        )
+        part2 = build_mesh_window_matrix(
+            fps,
+            k_in,
+            weights=w1,
+            weights_2=w2,
+            ells=ells_out,
+            ells_in=ells_in,
+            los=los,
+            wide_angle=True,
+            columns=[2, 3],
+        )
+        comb = accumulate_mesh_window_matrices([part1, part2])
+        comb.resum_input_odd_wide_angle(los=los, d=1.0, ells_even=ells_in)
+        np.testing.assert_allclose(
+            comb.matrix, mat.matrix, rtol=1e-13, atol=1e-13 * scale
+        )
+
+        # Binned 3D cubes with theory_ells + wide_angle=True match W @ P_ell
+        cubes = accumulate_mesh_window_cubes(
+            fps,
+            k_in,
+            weights=w1,
+            weights_2=w2,
+            ells=ells_out,
+            ells_in=ells_in,
+            los=los,
+            wide_angle=True,
+            theory_ells=theory_ells,
+        )
+        pred_mat = mat.apply(theory_ells)
+        for ell in ells_out:
+            p1d, _, _ = bin_3d_to_1d(
+                cubes[ell], fps.k_mode, fps.k1dbins, weights=fps.k1dweights
+            )
+            np.testing.assert_allclose(
+                p1d,
+                pred_mat[ell],
+                rtol=1e-12,
+                atol=1e-12 * max(float(np.max(np.abs(pred_mat[0]))), 1.0),
+            )
+
+
+def test_mesh_window_far_observer_kaiser_matches_3d_conv():
+    """Tilted far-LOS Kaiser W_{ell, ell'} @ P_{ell'} matches exact 3D convolution."""
+    from scipy.special import eval_legendre
+
+    from meer21cm.window import propose_mesh_k_in
+
+    ndim = (24, 24, 24)
+    blen = (400.0, 440.0, 400.0)
+    w = _asymmetric_mask(ndim, blen)
+    los_dir = np.array([1.0, 2.0, 3.0], dtype=float)
+    los_dir /= np.linalg.norm(los_dir)
+    obs = 1.0e7 * los_dir
+
+    fps = FieldPowerSpectrum(
+        np.ones(ndim, dtype="f8"),
+        blen,
+        weights_1=w,
+        los="endpoint",
+        los_observer=obs,
+        _skip_specification=True,
+    )
+    fps.k1dbins = np.linspace(0.03, 0.14, 6)
+    slicer = get_nd_slicer()
+    kw = np.ones_like(fps.k_mode, dtype=float)
+    for i in range(3):
+        kw *= (np.abs(fps.k_vec[i])[slicer[i]] <= 0.5 * fps.k_nyquist[i]).astype(float)
+    kw[0, 0, 0] = 0.0
+    fps.k1dweights = kw
+
+    def _cdm_like(k_arr):
+        x = np.asarray(k_arr, dtype=float) / 0.05
+        return 1.0e4 * x / (1.0 + x**2.5)
+
+    b, f_g = 1.5, 0.85
+    c0 = b**2 + 2.0 * b * f_g / 3.0 + f_g**2 / 5.0
+    c2 = 4.0 * b * f_g / 3.0 + 4.0 * f_g**2 / 7.0
+    c4 = 8.0 * f_g**2 / 35.0
+    k_in = propose_mesh_k_in(fps, n=48)
+    pm_in = _cdm_like(k_in)
+    p_in = {0: c0 * pm_in, 2: c2 * pm_in, 4: c4 * pm_in}
+
+    mat = build_mesh_window_matrix(
+        fps, k_in, weights=w, ells=ELLS, ells_in=ELLS, los="endpoint"
+    )
+    pred = mat.apply(p_in)
+
+    # Exact 3D convolution on the full FFT grid with tilted mu = khat . los_dir
+    full_axes = [2.0 * np.pi * np.fft.fftfreq(n, d=L / n) for n, L in zip(ndim, blen)]
+    kx, ky, kz = np.meshgrid(*full_axes, indexing="ij")
+    km = np.sqrt(kx**2 + ky**2 + kz**2)
+    mu = np.zeros_like(km)
+    nz = km > 0
+    mu[nz] = (kx[nz] * los_dir[0] + ky[nz] * los_dir[1] + kz[nz] * los_dir[2]) / km[nz]
+    p_true = _cdm_like(km) * (b + f_g * mu**2) ** 2
+    w_k = np.fft.fftn(w, norm="forward")
+    conv_full = np.real(
+        np.fft.fftn(np.fft.ifftn(p_true) * np.fft.ifftn(np.abs(w_k) ** 2))
+    ) * int(np.prod(ndim))
+    nz_r = ndim[2] // 2 + 1
+    R = float(power_weights_renorm(w, w))
+    p3d_conv = R * conv_full[..., :nz_r]
+    mu_r = mu[..., :nz_r]
+
+    p0_ref = _bin(fps, p3d_conv)
+    for ell in ELLS:
+        ref_ell = _bin(fps, p3d_conv * (2 * ell + 1) * eval_legendre(ell, mu_r))
+        rel_p0 = np.abs(pred[ell] - ref_ell) / np.maximum(np.abs(p0_ref), 1e-30)
+        assert (
+            float(np.nanmedian(rel_p0)) < 3.0e-3
+        ), f"ell={ell}: med |d/P0| = {np.nanmedian(rel_p0):.4e}"
+
+    # Verify W_{ell, 0} alone misses Kaiser P_2 completely
+    mat0 = build_mesh_window_matrix(
+        fps, k_in, weights=w, ells=ELLS, ells_in=(0,), los="endpoint"
+    )
+    pred0 = mat0.apply({0: p_in[0]})
+    p2_ref = _bin(fps, p3d_conv * 5.0 * eval_legendre(2, mu_r))
+    assert float(np.nanmedian(np.abs(pred0[2] - p2_ref) / np.abs(p2_ref))) > 0.5

@@ -581,9 +581,11 @@ class SmoothWindowEstimator:
             selection_mask=selection_mask,
             weights_grid_1=kwargs.pop(
                 "weights_grid_1",
-                None
-                if used_weights_1_fallback
-                else getattr(ps, "weights_grid_1", None),
+                (
+                    None
+                    if used_weights_1_fallback
+                    else getattr(ps, "weights_grid_1", None)
+                ),
             ),
             weights_grid_2=kwargs.pop(
                 "weights_grid_2", getattr(ps, "weights_grid_2", None)
@@ -896,10 +898,12 @@ class MultipolePowerSpectrum(
       ``out_mode_scale=1``, :math:`W_{\mathrm{MAS}}^2` on the theory
       shell.
 
-    Mesh :math:`W` has ``ells_in=(0,)``.  Kaiser anisotropy on mesh is
-    :meth:`run_model_power_3d` (``power_kmu`` on the theory IFFT) then
-    bin the cubes — not ``W @ P_0``.  Smooth windows keep Hankel / Wigner
-    :math:`W` times Kaiser :math:`P_\ell`.
+    Mesh :math:`W` uses local-LOS Gaunt-factored input multipoles
+    ``window_ells_in`` (defaulting to ``(0, 2, 4)`` when ``kaiser_rsd``
+    is True and ``(0,)`` when isotropic), so 1D multipoles evaluate
+    directly as ``W @ P_\ell`` without rebuilding :math:`W` when bias,
+    :math:`f`, FoG :math:`\sigma_v`, or cosmology change.  Smooth windows
+    use Hankel / Wigner :math:`W` times Kaiser :math:`P_\ell`.
 
     Do **not** pair Yamamoto data with inherited
     ``auto_power_tracer_*_model`` (those cubes use box-:math:`z` :math:`\mu`).
@@ -918,6 +922,11 @@ class MultipolePowerSpectrum(
         Hankel / Wigner matrix (Kaiser :math:`P_\ell` in).
     window_ells : sequence of int, default (0, 2, 4)
         Output multipoles for :math:`W` and the 3D cubes.
+    window_ells_in : sequence of int, optional
+        Input theory multipoles :math:`\ell'` for the mesh window
+        matrix.  ``None`` selects ``(0,)`` when ``kaiser_rsd`` is False,
+        or even poles up to ``max(4, max_even_out)`` when ``kaiser_rsd``
+        is True.
     window_taper_axes : sequence of int, default ()
         Post-deposit Blackman–Harris axes.  Empty: untapered operator.
         With a dish beam this selects CIC-then-T + beam; without a beam,
@@ -943,12 +952,13 @@ class MultipolePowerSpectrum(
     theory_nmu : int, default 64
         Gauss–Legendre nodes for continuous :math:`P_\ell(k_{\mathrm{in}})`.
     wide_angle : bool, default False
-        Smooth-window only: resum wa_order=1 odd wide-angle into :math:`W`.
+        Include :math:`O(1/d)` wide-angle odd-pole resummation in
+        :math:`W` (per-voxel :math:`1/d(\mathbf x)` on mesh; effective
+        :math:`1/d` on smooth).
     include_beam, include_sky_sampling, compensate : list, default all False
         Legacy 3D ``get_model_power_i`` flags.  Keep False on this class.
     kaiser_rsd : bool, default True
-        RSD in ``power_kmu``.  On mesh, quadrupole/hexadecapole 1D needs
-        :meth:`run_model_power_3d`.
+        RSD in ``power_kmu`` and theory multipoles :math:`P_{\ell'}(k_{\mathrm{in}})`.
     **params
         Forwarded to :class:`~meer21cm.cosmology.CosmologyCalculator`
         (survey, cosmology, …).
@@ -1021,6 +1031,7 @@ class MultipolePowerSpectrum(
         los_observer=None,
         window="mesh",
         window_ells=(0, 2, 4),
+        window_ells_in=None,
         beam_at_theory_mode=True,
         beam_n_mu=4,
         beam_n_phi=1,
@@ -1134,6 +1145,9 @@ class MultipolePowerSpectrum(
         self.theory_nmu = int(theory_nmu)
         self.n_k_in = int(n_k_in)
         self._window_taper_axes = tuple(int(a) for a in window_taper_axes)
+        self._window_ells_in = (
+            None if window_ells_in is None else tuple(int(e) for e in window_ells_in)
+        )
         self.wide_angle = bool(wide_angle)
         self._window_k_in: NDArray[np.floating] | None = None
         self._window_stale = False
@@ -1253,17 +1267,32 @@ class MultipolePowerSpectrum(
         return self._data_multipoles
 
     @property
+    def window_ells_in(self) -> tuple[int, ...]:
+        """Theory input multipoles :math:`\\ell'` for the mesh window matrix."""
+        if self._window_ells_in is not None:
+            return self._window_ells_in
+        if not self.kaiser_rsd:
+            return (0,)
+        even_out = [int(e) for e in self.window_ells if int(e) % 2 == 0]
+        max_even = max(even_out) if even_out else 0
+        return tuple(range(0, max(4, max_even) + 1, 2))
+
+    @window_ells_in.setter
+    def window_ells_in(self, value) -> None:
+        self._window_ells_in = None if value is None else tuple(int(e) for e in value)
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
     @tagging("cosmo_model", "nu", "kmode", "mumode", "tracer_1", "rsd")
     def model_multipoles(self) -> dict[str, Any] | None:
         r"""
         Windowed theory multipoles from the current ``power_kmu``.
 
-        - ``window='smooth'`` or mesh with ``kaiser_rsd=False``: ``W @ P_\ell(k_{\mathrm{in}})``
-          after :meth:`run_window_matrix`.
-        - ``window='mesh'`` and ``kaiser_rsd=True``: bins the 3D cubes from
-          :meth:`run_model_power_3d` (Kaiser lives on the theory IFFT, not
-          in mesh ``W``, which has ``ells_in=(0,)``).  If cubes are missing,
-          logs a warning and falls back to ``W @ P_0`` when a matrix exists.
+        Evaluates ``W @ P_\ell(k_{\mathrm{in}})`` whenever :meth:`run_window_matrix`
+        has been run (for both ``window='mesh'`` and ``window='smooth'``, with or
+        without ``kaiser_rsd``).  Falls back to binning :meth:`run_model_power_3d`
+        cubes when cubes were built without a window matrix.
 
         Returns
         -------
@@ -1272,12 +1301,13 @@ class MultipolePowerSpectrum(
             on the matrix path).  ``None`` if neither ``W`` nor 3D cubes
             have been built.
         """
-        mesh_kaiser = self.window_kind == "mesh" and bool(self.kaiser_rsd)
-        if mesh_kaiser and self._model_power_3d is not None:
+        if (
+            self._window_matrix_obj is None
+            and self._window_matrix_raw is None
+            and self._model_power_3d is not None
+        ):
             return self._bin_model_power_3d()
         self._warn_window_status()
-        if mesh_kaiser and self._model_power_3d is None:
-            logger.warning(_MESH_KAISER_NO_CUBES)
         if self._window_matrix_obj is None and self._window_matrix_raw is None:
             return None
         if self._model_multipoles is None:
@@ -1398,9 +1428,15 @@ class MultipolePowerSpectrum(
         """Kernel kwargs for :func:`build_mesh_window_matrix` (mesh only)."""
         k_in = self._resolve_k_in()
         ells = self.window_ells
+        ells_in = self.window_ells_in
         mode_scale = self._window_mode_scale()
+        common = dict(
+            ells_in=ells_in,
+            los=self.los,
+            wide_angle=self.wide_angle,
+        )
         if self._use_tapered_beam():
-            return tapered_theory_beam_kernels(
+            kw = tapered_theory_beam_kernels(
                 self,
                 k_in,
                 renorm_weights=self._inner_mode_taper_weights(),
@@ -1413,6 +1449,8 @@ class MultipolePowerSpectrum(
                 beam_diag_as_ratio=self._beam_diag_as_ratio,
                 taper_func=self.taper_func,
             )
+            kw.update(common)
+            return kw
         if self._use_inner_mode_taper():
             weights = self._inner_mode_taper_weights()
             return dict(
@@ -1420,9 +1458,10 @@ class MultipolePowerSpectrum(
                 ells=ells,
                 mode_scale=self._inner_mode_scale(),
                 renorm_weights=weights,
+                **common,
             )
         if self._use_mas_out():
-            return _mas_out_kernel_kwargs(
+            kw = _mas_out_kernel_kwargs(
                 self,
                 k_in,
                 renorm_weights=self._renorm_weights(),
@@ -1437,12 +1476,15 @@ class MultipolePowerSpectrum(
                 beam_ylm=self._beam_ylm,
                 beam_ylm_lmax=self._beam_ylm_lmax,
             )
+            kw.update(common)
+            return kw
         weights = self._selection_weights()
         return dict(
             weights=weights,
             ells=ells,
             mode_scale=mode_scale,
             renorm_weights=self._renorm_weights(),
+            **common,
         )
 
     def _make_smooth_window_estimator(
@@ -1508,17 +1550,16 @@ class MultipolePowerSpectrum(
         return build_mesh_window_matrix(self, k_in, columns=columns, **kw)
 
     def _theory_for_cubes(self):
-        """``(theory_p0, theory_kmu)`` for :meth:`run_model_power_3d`."""
+        """``(theory_ells, theory_kmu)`` for :meth:`run_model_power_3d`."""
         k_in = self._resolve_k_in()
-        if self.kaiser_rsd and self.window_kind == "mesh":
-            pk = np.asarray(
-                self.power_kmu(which="auto_1", include_mean_amp=True), dtype=float
-            )
-            return None, pk
-        theory0 = self.get_theory_multipoles_kmu(k_in, ells=(0,), nmu=self.theory_nmu)[
+        ells_in = self.window_ells_in
+        p_in = self.get_theory_multipoles_kmu(k_in, ells=ells_in, nmu=self.theory_nmu)[
             "P_ell"
-        ][0]
-        return np.asarray(theory0, dtype=float), None
+        ]
+        theory_ells = {
+            int(ellp): np.asarray(p_in[ellp], dtype=float) for ellp in ells_in
+        }
+        return theory_ells, None
 
     def _fill_model_cubes(self, columns=None) -> dict[int, np.ndarray]:
         """Build (a chunk of) theory-baked 3D mesh-window cubes."""
@@ -1529,11 +1570,11 @@ class MultipolePowerSpectrum(
             )
         k_in = self._resolve_k_in()
         kw = self._mesh_operator_kwargs()
-        theory, theory_kmu = self._theory_for_cubes()
+        theory_ells, theory_kmu = self._theory_for_cubes()
         return accumulate_mesh_window_cubes(
             self,
             k_in,
-            theory=theory,
+            theory_ells=theory_ells,
             theory_kmu=theory_kmu,
             columns=columns,
             **kw,
@@ -1576,11 +1617,9 @@ class MultipolePowerSpectrum(
         Build theory-baked 3D Yamamoto multipole cubes (serial).
 
         Same mesh operator as :meth:`run_window_matrix`, but each column
-        is scaled by isotropic :math:`P_0(k_{\mathrm{in}})` or, when
-        ``kaiser_rsd`` is True, by :meth:`~meer21cm.model.ModelPowerSpectrum.power_kmu`
-        on the theory IFFT, and **summed unbinned**.  Use this for
-        cylindrical power (:meth:`~meer21cm.power.PowerSpectrum.get_cy_power`)
-        and for mesh Kaiser 1D (:attr:`model_multipoles` bins the cubes).
+        is weighted by local-LOS theory multipoles :math:`P_{\ell'}(k_{\mathrm{in}})`
+        and **summed unbinned**.  Use this for cylindrical power
+        (:meth:`~meer21cm.power.PowerSpectrum.get_cy_power`).
 
         Parameters
         ----------
@@ -1712,6 +1751,14 @@ class MultipolePowerSpectrum(
             Attached as :attr:`window_matrix`.
         """
         mat = accumulate_mesh_window_matrices(list(results))
+        if (
+            self.window_kind == "mesh"
+            and self.wide_angle
+            and tuple(mat.ells_in) != self.window_ells_in
+        ):
+            mat.resum_input_odd_wide_angle(
+                los=self.los, d=1.0, ells_even=self.window_ells_in
+            )
         self.set_window_matrix(mat)
         self._window_k_in = np.asarray(mat.k_in, dtype=float)
         self._window_stale = False
@@ -1747,11 +1794,11 @@ class MultipolePowerSpectrum(
         kw = self._mesh_operator_kwargs()
         if kw.get("in_bin_weights") is not None:
             return [({"use_worker_object": True, "kind": "cubes"}, ch) for ch in chunks]
-        theory, theory_kmu = self._theory_for_cubes()
+        theory_ells, theory_kmu = self._theory_for_cubes()
         build_kwargs = dict(
             ps=self,
             k_in=self._resolve_k_in(),
-            theory=theory,
+            theory_ells=theory_ells,
             theory_kmu=theory_kmu,
             **kw,
         )

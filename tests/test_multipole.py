@@ -535,3 +535,70 @@ def test_multipole_smooth_window_wires_k1dweights_and_w_zero():
     mps.run_window_matrix()
     pred_nocut = mps.model_multipoles["P_ell"]
     assert not np.allclose(pred_mps[2], pred_nocut[2])
+
+
+def test_multipole_mesh_kaiser_uses_w_ell_without_rebuild():
+    """MultipolePowerSpectrum(window='mesh', kaiser_rsd=True) uses W_{ell,ell'} @ P_{ell'}."""
+    from meer21cm.multipole import run_window_column
+
+    ndim = (16, 16, 16)
+    blen = (240.0, 260.0, 240.0)
+    xs = [np.linspace(-1.0, 1.0, n) for n in ndim]
+    xx, yy, zz = np.meshgrid(*xs, indexing="ij")
+    w = np.exp(-1.5 * ((xx - 0.1) ** 2 + (yy + 0.05) ** 2 + zz**2))
+    obs = np.array([120.0, -90.0, 450.0], dtype=float)
+
+    for wa in (False, True):
+        mps = MultipolePowerSpectrum(
+            field_1=np.ones(ndim, dtype="f8"),
+            box_len=blen,
+            weights_grid_1=w,
+            los="endpoint",
+            los_observer=obs,
+            kaiser_rsd=True,
+            tracer_bias_1=1.5,
+            sigma_v_1=0.0,
+            window="mesh",
+            window_ells=(0, 1, 2, 3, 4) if wa else ELLS,
+            wide_angle=wa,
+            n_k_in=16,
+        )
+        mps.weights_1 = w
+        mps.k1dbins = np.linspace(0.04, 0.16, 5)
+        kw = np.ones_like(mps.k_mode, dtype=float)
+        kw[0, 0, 0] = 0.0
+        mps.k1dweights = kw
+
+        assert mps.window_ells_in == (0, 2, 4)
+        mat = mps.run_window_matrix()
+        assert mat.ells_in == (0, 2, 4)
+
+        p_base = mps.model_multipoles["P_ell"]
+        # Updating bias / FoG must update model_multipoles without rebuilding W
+        mps.tracer_bias_1 = 2.0
+        mps.sigma_v_1 = 150.0
+        p_upd = mps.model_multipoles["P_ell"]
+        assert mps._window_matrix_obj is mat
+        assert not np.allclose(p_upd[0], p_base[0])
+        assert not np.allclose(p_upd[2], p_base[2])
+
+        # Binned run_model_power_3d (local-LOS theory_ells) matches W @ P_ell
+        mps.run_model_power_3d()
+        p_cubes = mps._bin_model_power_3d()["P_ell"]
+        scale = max(float(np.nanmax(np.abs(p_upd[0]))), 1.0)
+        for ell in mps.window_ells:
+            np.testing.assert_allclose(
+                p_cubes[ell], p_upd[ell], rtol=1e-10, atol=1e-10 * scale
+            )
+
+        # Column-parallel chunk workflow matches serial run_window_matrix
+        args_list = mps.get_arg_list_for_window_columns(n_chunks=3)
+        partials = [run_window_column(kw_c, cols) for kw_c, cols in args_list]
+        mat_par = mps.accumulate_window_columns(partials)
+        assert mat_par.ells_in == (0, 2, 4)
+        np.testing.assert_allclose(
+            mat_par.matrix,
+            mat.matrix,
+            rtol=1e-12,
+            atol=1e-12 * max(float(np.max(np.abs(mat.matrix))), 1.0),
+        )

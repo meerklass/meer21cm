@@ -125,9 +125,14 @@ from scipy.special import eval_legendre, spherical_jn
 from .estimator import MultipoleShellMap
 from .fftlog import CorrelationToPower, PowerToCorrelation
 from .power_ops import power_weights_renorm
-from .spherical import get_real_Ylm, unit_khat_from_k_vec
+from .spherical import (
+    get_real_Ylm,
+    los_distances_from_observer,
+    real_gaunt_table,
+    unit_khat_from_k_vec,
+)
 from .util import legendre_polynomial_with_factor
-from .wide_angle import power_spectrum_odd_wide_angle_matrix
+from .wide_angle import power_spectrum_odd_wide_angle_matrix, propose_odd_wa_ells
 
 logger = logging.getLogger(__name__)
 
@@ -1749,22 +1754,49 @@ def map_sampling_shot_diagonal(
     }
 
 
+def _yamamoto_xi_kernels_lm(
+    w_a,
+    w_b,
+    xhat,
+    needed_LM: Sequence[tuple[int, int]],
+    *,
+    deconvolve_mas: bool,
+    wh_safe,
+) -> dict[tuple[int, int], NDArray[np.floating]]:
+    """Real-space Yamamoto kernels ``Q_{LM}(s) = IFFT[FFT[w_A Y_{LM}] FFT[w_B]*]``."""
+    w_a_np = np.asarray(w_a, dtype=float)
+    w_b_np = np.asarray(w_b, dtype=float)
+    shape = tuple(w_a_np.shape)
+    axes = tuple(range(len(shape)))
+    wb_tilde = np.fft.rfftn(w_b_np, norm="forward")
+    if deconvolve_mas:
+        wb_tilde = wb_tilde / wh_safe
+    wb_conj = np.conj(wb_tilde)
+    xi: dict[tuple[int, int], NDArray[np.floating]] = {}
+    for L, M in needed_LM:
+        ylm = get_real_Ylm(L, M)
+        c_rfft = np.fft.rfftn(w_a_np * ylm(*xhat), norm="forward")
+        if deconvolve_mas:
+            c_rfft = c_rfft / wh_safe
+        xi[(int(L), int(M))] = np.fft.irfftn(c_rfft * wb_conj, s=shape, axes=axes)
+    return xi
+
+
 def _yamamoto_xi_kernels(w, xhat, ells_out, *, deconvolve_mas, wh_safe):
     """Real-space Yamamoto kernels ``xi[ℓ,m] = IFFT[FFT[w Y_ℓm] FFT[w]*]``."""
-    w = np.asarray(w, dtype=float)
-    shape = tuple(w.shape)
-    w_tilde = np.fft.rfftn(w, norm="forward")
+    w_np = np.asarray(w, dtype=float)
+    w_tilde = np.fft.rfftn(w_np, norm="forward")
     if deconvolve_mas:
         w_tilde = w_tilde / wh_safe
-    xi: dict[tuple[int, int], NDArray[np.complexfloating]] = {}
-    for ell in ells_out:
-        for m in range(-ell, ell + 1):
-            ylm = get_real_Ylm(ell, m)
-            c_rfft = np.fft.rfftn(w * ylm(*xhat), norm="forward")
-            if deconvolve_mas:
-                c_rfft = c_rfft / wh_safe
-            c_rfft = c_rfft * np.conj(w_tilde)
-            xi[(ell, m)] = np.fft.ifftn(_extend_hermitian_z(c_rfft, shape))
+    needed = [(int(ell), m) for ell in ells_out for m in range(-int(ell), int(ell) + 1)]
+    xi = _yamamoto_xi_kernels_lm(
+        w_np,
+        w_np,
+        xhat,
+        needed,
+        deconvolve_mas=deconvolve_mas,
+        wh_safe=wh_safe,
+    )
     return xi, w_tilde
 
 
@@ -1773,12 +1805,17 @@ def _execute_mesh_window(
     k_in: ArrayLike,
     *,
     weights: ArrayLike,
+    weights_2: ArrayLike | None = None,
     ells: Sequence[int] = (0, 2, 4),
+    ells_in: Sequence[int] | None = None,
+    los: str | None = None,
+    wide_angle: bool = False,
     mode_scale: ArrayLike | None = None,
     out_mode_scale: ArrayLike | None = None,
     deconvolve_mas: bool = False,
     w_mas: ArrayLike | None = None,
     renorm_weights: ArrayLike | None = None,
+    renorm_weights_2: ArrayLike | None = None,
     map_m2: ArrayLike | None = None,
     out_bin_weights: Sequence[ArrayLike] | None = None,
     out_group_index: ArrayLike | None = None,
@@ -1790,6 +1827,7 @@ def _execute_mesh_window(
     columns: Sequence[int] | Sequence[tuple[int, int]] | None = None,
     column_empty: Callable[[int, int], bool] | None = None,
     theory: ArrayLike | None = None,
+    theory_ells: Mapping[int, ArrayLike] | None = None,
     theory_kmu: ArrayLike | None = None,
     want: str = "matrix",
     progress=None,
@@ -1798,38 +1836,73 @@ def _execute_mesh_window(
 
     See :func:`build_mesh_window_matrix` and
     :func:`accumulate_mesh_window_cubes` for equations and parameters.
-    Extra arguments: ``theory``, ``theory_kmu``, ``want``, ``progress``.
     """
-    require_yamamoto_los(str(getattr(ps, "los", "endpoint")))
+    los_use = require_yamamoto_los(
+        str(getattr(ps, "los", "endpoint") if los is None else los)
+    )
+    sigma_los = 1.0 if los_use == "firstpoint" else -1.0
     want_s = str(want)
     if want_s not in ("matrix", "cubes"):
         raise ValueError("want must be 'matrix' or 'cubes'")
     ells_out_t = tuple(int(e) for e in ells)
-    ells_in_t = (0,)
-    k_in_np = np.asarray(k_in, dtype=float)
-    _warn_truncated_mesh_k_in(ps, k_in_np)
-    w = np.asarray(weights, dtype=float)
-    shape = tuple(w.shape)
-    n_grid = int(np.prod(shape))
-    w_ren = w if renorm_weights is None else np.asarray(renorm_weights, dtype=float)
-    if w_ren.shape != shape:
-        raise ValueError("renorm_weights must match weights shape")
-    R = float(power_weights_renorm(w_ren, w_ren))
+    ells_in_req = (0,) if ells_in is None else tuple(int(e) for e in ells_in)
+    if not ells_in_req:
+        raise ValueError("ells_in must be non-empty")
 
-    w_tilde = np.fft.rfftn(w, norm="forward")
+    do_wa = bool(wide_angle)
+    if do_wa:
+        if any(e % 2 for e in ells_in_req):
+            raise ValueError("wide_angle=True requires even ells_in")
+        odd_wa = propose_odd_wa_ells(ells_in_req)
+        ells_in_t = tuple(sorted(set(ells_in_req) | set(odd_wa)))
+    else:
+        ells_in_t = ells_in_req
+
+    k_in_np = np.asarray(k_in, dtype=float)
+    n_in = len(k_in_np)
+    _warn_truncated_mesh_k_in(ps, k_in_np)
+    w1 = np.asarray(weights, dtype=float)
+    is_cross = weights_2 is not None
+    w2 = w1 if not is_cross else np.asarray(weights_2, dtype=float)
+    shape = tuple(w1.shape)
+    axes = tuple(range(len(shape)))
+    if w2.shape != shape:
+        raise ValueError(f"weights_2 shape {w2.shape} != weights shape {shape}")
+    n_grid = int(np.prod(shape))
+    w_ren_1 = w1 if renorm_weights is None else np.asarray(renorm_weights, dtype=float)
+    if w_ren_1.shape != shape:
+        raise ValueError("renorm_weights must match weights shape")
+    if renorm_weights_2 is None:
+        w_ren_2 = w_ren_1 if not is_cross else w2
+    else:
+        w_ren_2 = np.asarray(renorm_weights_2, dtype=float)
+        if w_ren_2.shape != shape:
+            raise ValueError("renorm_weights_2 must match weights shape")
+    R = float(power_weights_renorm(w_ren_1, w_ren_2))
+
+    rfft_shape = (*shape[:-1], shape[-1] // 2 + 1)
     wh_safe = None
     if deconvolve_mas:
         if w_mas is None:
             raise ValueError("deconvolve_mas=True requires w_mas on the rFFT grid")
         wh = np.asarray(w_mas, dtype=float)
-        if wh.shape != w_tilde.shape:
-            raise ValueError(f"w_mas shape {wh.shape} != rFFT shape {w_tilde.shape}")
+        if wh.shape != rfft_shape:
+            raise ValueError(f"w_mas shape {wh.shape} != rFFT shape {rfft_shape}")
         wh_safe = np.where(np.abs(wh) > 1e-30, wh, 1.0)
-        w_tilde = w_tilde / wh_safe
 
     khat = unit_khat_from_k_vec(ps.k_vec)
     xhat = ps.los_xhat
-    nz = w_tilde.shape[2]
+    inv_d = None
+    if do_wa:
+        obs = getattr(ps, "los_observer", None)
+        if obs is None:
+            obs = getattr(ps, "box_origin", None)
+        if obs is None:
+            raise ValueError(
+                "wide_angle=True requires ps.los_observer or ps.box_origin"
+            )
+        dist = los_distances_from_observer(ps.x_vec, obs)
+        inv_d = np.where(dist > 0.0, 1.0 / np.where(dist > 0.0, dist, 1.0), 0.0)
 
     k_mode = np.asarray(ps.k_mode, dtype=float).ravel()
     k1dweights = (
@@ -1840,46 +1913,85 @@ def _execute_mesh_window(
     k1dbins = np.asarray(ps.k1dbins, dtype=float)
     n_out = len(k1dbins) - 1
     if mode_scale is None:
-        ms = np.ones(w_tilde.shape, dtype=float)
+        ms = np.ones(rfft_shape, dtype=float)
     else:
         ms = np.asarray(mode_scale, dtype=float)
-        if ms.shape != w_tilde.shape:
+        if ms.shape != rfft_shape:
             raise ValueError(
                 "mode_scale must match the rFFT grid shape "
-                f"(got {ms.shape}, expected {w_tilde.shape})"
+                f"(got {ms.shape}, expected {rfft_shape})"
             )
 
     if out_mode_scale is None:
-        oms = np.ones(w_tilde.shape, dtype=float)
+        oms = np.ones(rfft_shape, dtype=float)
     else:
         oms = np.asarray(out_mode_scale, dtype=float)
-        if oms.shape != w_tilde.shape:
+        if oms.shape != rfft_shape:
             raise ValueError(
                 "out_mode_scale must match the rFFT grid shape "
-                f"(got {oms.shape}, expected {w_tilde.shape})"
+                f"(got {oms.shape}, expected {rfft_shape})"
             )
 
     # |k| shell of each theory node (Voronoi on k_in) and of each output bin
     shell_edges = np.concatenate(([0.0], 0.5 * (k_in_np[:-1] + k_in_np[1:]), [np.inf]))
     in_shell = [
-        (k_mode >= shell_edges[j]) & (k_mode < shell_edges[j + 1])
-        for j in range(len(k_in_np))
+        (k_mode >= shell_edges[j]) & (k_mode < shell_edges[j + 1]) for j in range(n_in)
     ]
+
     pk_mu = None
     if theory_kmu is not None:
         pk_mu = np.asarray(theory_kmu, dtype=float)
-        if pk_mu.shape != w_tilde.shape:
-            raise ValueError(f"theory_kmu shape {pk_mu.shape} != rFFT {w_tilde.shape}")
-    theory_j = None
-    if theory is not None:
-        theory_j = np.asarray(theory, dtype=float).reshape(-1)
-        if theory_j.size != len(k_in_np):
-            raise ValueError(f"theory length {theory_j.size} != n_k_in {len(k_in_np)}")
+        if pk_mu.shape != rfft_shape:
+            raise ValueError(f"theory_kmu shape {pk_mu.shape} != rFFT {rfft_shape}")
+        if ells_in_t != (0,):
+            raise ValueError("theory_kmu is only supported with ells_in=(0,)")
+
+    theory_by_ell: dict[int, NDArray[np.floating]] | None = None
+    if want_s == "cubes" and pk_mu is None:
+        if theory_ells is not None:
+            theory_by_ell = {}
+            for ellp in ells_in_req:
+                if ellp not in theory_ells:
+                    raise ValueError(
+                        f"theory_ells missing required input multipole ell'={ellp}"
+                    )
+                arr = np.asarray(theory_ells[ellp], dtype=float).reshape(-1)
+                if arr.size != n_in:
+                    raise ValueError(
+                        f"theory_ells[{ellp}] length {arr.size} != n_k_in {n_in}"
+                    )
+                theory_by_ell[ellp] = arr
+            if do_wa:
+                m_wa = power_spectrum_odd_wide_angle_matrix(
+                    k_in_np,
+                    ells_in=ells_in_req,
+                    ells_out=ells_in_t,
+                    d=1.0,
+                    los=los_use,
+                )
+                vec_even = np.concatenate([theory_by_ell[e] for e in ells_in_req])
+                vec_full = m_wa @ vec_even
+                theory_by_ell = {
+                    e: vec_full[idx * n_in : (idx + 1) * n_in]
+                    for idx, e in enumerate(ells_in_t)
+                }
+        elif theory is not None:
+            theory_j = np.asarray(theory, dtype=float).reshape(-1)
+            if theory_j.size != n_in:
+                raise ValueError(f"theory length {theory_j.size} != n_k_in {n_in}")
+            if ells_in_t != (0,):
+                raise ValueError(
+                    "1D theory is only supported with ells_in=(0,); "
+                    "pass theory_ells={ell': P_ell'(k_in)} for multi-ell' cubes"
+                )
+            theory_by_ell = {0: theory_j}
+
     acc_cubes = (
-        {ell: np.zeros(w_tilde.shape, dtype=float) for ell in ells_out_t}
+        {ell: np.zeros(rfft_shape, dtype=float) for ell in ells_out_t}
         if want_s == "cubes"
         else None
     )
+
     bin_idx = np.digitize(k_mode, k1dbins) - 1
     valid = (bin_idx >= 0) & (bin_idx < n_out) & (k1dweights > 0)
     w_bin = np.bincount(
@@ -1891,7 +2003,70 @@ def _execute_mesh_window(
     ) / np.where(np.isnan(w_bin), 1.0, w_bin)
     nmodes = np.bincount(bin_idx[valid], minlength=n_out).astype(float)
 
-    matrix = np.zeros((len(ells_out_t) * n_out, len(k_in_np)), dtype=float)
+    matrix = np.zeros((len(ells_out_t) * n_out, len(ells_in_t) * n_in), dtype=float)
+
+    # Precompute real Gaunt contraction tables & rFFT-grid Y_{lm}(khat) once
+    ells_in_even = tuple(e for e in ells_in_t if e % 2 == 0)
+    ells_in_odd = tuple(e for e in ells_in_t if e % 2 == 1)
+    needed_LM_even, gaunt_even = (
+        real_gaunt_table(ells_out_t, ells_in_even) if ells_in_even else ([], {})
+    )
+    needed_LM_odd, gaunt_odd = (
+        real_gaunt_table(ells_out_t, ells_in_odd) if ells_in_odd else ([], {})
+    )
+    gaunt_grouped = {**gaunt_even, **gaunt_odd}
+    needed_LM_plain = (
+        needed_LM_even if do_wa else sorted(set(needed_LM_even) | set(needed_LM_odd))
+    )
+    needed_LM_wa = needed_LM_odd if do_wa else []
+
+    all_k_ells = sorted(set(ells_out_t) | set(ells_in_t))
+    ylm_k: dict[tuple[int, int], NDArray[np.floating]] = {}
+    for ell_k in all_k_ells:
+        for m_k in range(-ell_k, ell_k + 1):
+            arr_k = np.array(
+                np.broadcast_to(
+                    np.asarray(get_real_Ylm(ell_k, m_k)(*khat), dtype=float), rfft_shape
+                ),
+                dtype=float,
+                copy=True,
+            )
+            if ell_k > 0:
+                arr_k[0, 0, 0] = 0.0
+            ylm_k[(ell_k, m_k)] = arr_k
+
+    def _pair_weights(w_tracer1):
+        w_t2 = w2 if is_cross else w_tracer1
+        return (w_tracer1, w_t2) if los_use == "firstpoint" else (w_t2, w_tracer1)
+
+    def _build_xi_pair(w_tracer1):
+        w_a, w_b = _pair_weights(w_tracer1)
+        xi_plain = (
+            _yamamoto_xi_kernels_lm(
+                w_a,
+                w_b,
+                xhat,
+                needed_LM_plain,
+                deconvolve_mas=deconvolve_mas,
+                wh_safe=wh_safe,
+            )
+            if needed_LM_plain
+            else {}
+        )
+        xi_wa = (
+            _yamamoto_xi_kernels_lm(
+                w_a * inv_d,
+                w_b,
+                xhat,
+                needed_LM_wa,
+                deconvolve_mas=deconvolve_mas,
+                wh_safe=wh_safe,
+            )
+            if needed_LM_wa
+            else None
+        )
+        return xi_plain, xi_wa
+
     group_masks = None
     if in_bin_weights is not None:
         if out_bin_weights is not None:
@@ -1922,12 +2097,10 @@ def _execute_mesh_window(
             n_gin = int(gi_flat.max()) + 1
             scale_list = None
         weight_list = None
-        xi = None
+        xi_pair = None
     elif out_bin_weights is None:
         weight_list = None
-        xi, _ = _yamamoto_xi_kernels(
-            w, xhat, ells_out_t, deconvolve_mas=deconvolve_mas, wh_safe=wh_safe
-        )
+        xi_pair = _build_xi_pair(w1)
     else:
         if map_m2 is not None:
             raise ValueError("out_bin_weights is incompatible with map_m2")
@@ -1957,6 +2130,7 @@ def _execute_mesh_window(
                 )
             weight_list.append(arr)
         group_masks = [valid & (g_flat == g) for g in range(len(weight_list))]
+        xi_pair = None
 
     leg_s = None
     if leg_scale is not None:
@@ -1965,9 +2139,9 @@ def _execute_mesh_window(
         leg_s = {}
         for key, arr in leg_scale.items():
             a = np.asarray(arr, dtype=float)
-            if a.shape != w_tilde.shape:
+            if a.shape != rfft_shape:
                 raise ValueError(
-                    f"leg_scale[{key}] shape {a.shape} != rFFT {w_tilde.shape}"
+                    f"leg_scale[{key}] shape {a.shape} != rFFT {rfft_shape}"
                 )
             leg_s[tuple(int(v) for v in key)] = a
 
@@ -1976,66 +2150,96 @@ def _execute_mesh_window(
         diag_c = {}
         for key, arr in diag_correction.items():
             a = np.asarray(arr, dtype=float)
-            if a.shape != w_tilde.shape:
+            if a.shape != rfft_shape:
                 raise ValueError(
-                    f"diag_correction[{key}] shape {a.shape} != rFFT {w_tilde.shape}"
+                    f"diag_correction[{key}] shape {a.shape} != rFFT {rfft_shape}"
                 )
             diag_c[tuple(int(v) for v in key)] = a
 
-    def _theory_ifft(j, extra=None):
-        # T(q) is real and even, so the Hermitian extension is q -> -q on
-        # all three axes.  A z-only flip happens to agree for an isotropic
-        # shell but not for a mu group, whose membership is set by the
-        # observer LOS rather than the box axes.
-        # extra may be a bool partition (mu/phi groups) or a float
-        # theory weight (α_LM² on the whole shell).
-        t_rfft = ms * in_shell[j].reshape(w_tilde.shape)
+    def _shell_base_rfft(j, extra=None):
+        t_rfft = ms * in_shell[j].reshape(rfft_shape)
         if extra is not None:
-            t_rfft = t_rfft * np.asarray(extra, dtype=float).reshape(w_tilde.shape)
+            t_rfft = t_rfft * np.asarray(extra, dtype=float).reshape(rfft_shape)
         if pk_mu is not None:
             t_rfft = t_rfft * pk_mu
-        return np.fft.ifftn(_extend_hermitian_z(t_rfft.astype(complex), shape))
+        return t_rfft
 
-    def _fill_from_xi(xi_use, xi_t, j, mask=None, accumulate=False, in_mask=None):
+    def _theory_phis(j, extra=None) -> dict[int, dict[int, NDArray[np.floating]]]:
+        """Real-space theory shell IFFTs ``Phi[ell'][m'](s)`` for all ``ell'``."""
+        base = _shell_base_rfft(j, extra=extra)
+        phis: dict[int, dict[int, NDArray[np.floating]]] = {}
+        for ellp in ells_in_t:
+            if ellp == 0:
+                phis[0] = {0: np.fft.irfftn(base.astype(complex), s=shape, axes=axes)}
+            else:
+                eta = (1j * sigma_los) if (ellp % 2) else 1.0
+                phi_lp: dict[int, NDArray[np.floating]] = {}
+                for mp in range(-ellp, ellp + 1):
+                    t_mp = (base * ylm_k[(ellp, mp)]).astype(complex) * eta
+                    phi_lp[mp] = np.fft.irfftn(t_mp, s=shape, axes=axes)
+                phis[ellp] = phi_lp
+        return phis
+
+    def _fill_from_xi(xi_both, phis, j, mask=None, accumulate=False, in_mask=None):
+        xi_plain, xi_wa = xi_both
         sel = valid if mask is None else mask
         t_diag = None
-        if diag_c is not None:
-            # kappa = 0 means q = k, so an inner-mode group restricts which
-            # output modes may take the diagonal — otherwise every group
-            # would add it again.
+        if diag_c is not None and 0 in ells_in_t:
             sel_in = in_shell[j] if in_mask is None else (in_shell[j] & in_mask)
-            t_diag = ms * sel_in.reshape(w_tilde.shape)
+            t_diag = ms * sel_in.reshape(rfft_shape)
             if pk_mu is not None:
                 t_diag = t_diag * pk_mu
-        amp = 1.0 if pk_mu is not None or theory_j is None else float(theory_j[j])
-        for i_ell, ell in enumerate(ells_out_t):
-            cube = np.zeros(w_tilde.shape, dtype=complex)
-            for m in range(-ell, ell + 1):
-                ylm = get_real_Ylm(ell, m)
-                conv = np.fft.fftn(xi_use[(ell, m)] * xi_t) * n_grid
-                term = conv[..., :nz]
-                if leg_s is not None and (ell, m) in leg_s:
-                    term = term * leg_s[(ell, m)]
-                cube = cube + ylm(*khat) * term
-                if t_diag is not None and (ell, m) in diag_c:
-                    cube = cube + ylm(*khat) * (diag_c[(ell, m)] * t_diag)
-            p3d = (4.0 * np.pi) * R * np.real(cube) * oms
-            if want_s == "cubes":
-                acc_cubes[ell] += amp * p3d
-                continue
-            binned = (
-                np.bincount(
-                    bin_idx[sel],
-                    weights=(p3d.ravel() * k1dweights)[sel],
-                    minlength=n_out,
-                )
-                / w_bin
+
+        for i_in, ellp in enumerate(ells_in_t):
+            xi_use = xi_wa if (do_wa and (ellp % 2)) else xi_plain
+            phi_lp = phis[ellp]
+            pref_lp = 1.0 if ellp == 0 else (4.0 * np.pi / (2 * ellp + 1))
+            amp = (
+                1.0
+                if (pk_mu is not None or theory_by_ell is None)
+                else float(theory_by_ell[ellp][j])
             )
-            rows = slice(i_ell * n_out, (i_ell + 1) * n_out)
-            if mask is None and not accumulate:
-                matrix[rows, j] = np.nan_to_num(binned)
-            else:
-                matrix[rows, j] += np.nan_to_num(binned)
+            col_idx = i_in * n_in + j
+            for i_ell, ell in enumerate(ells_out_t):
+                cube = np.zeros(rfft_shape, dtype=complex)
+                for m in range(-ell, ell + 1):
+                    if ellp == 0:
+                        F_lm = xi_use[(ell, m)] * phi_lp[0]
+                    else:
+                        F_lm = np.zeros(shape, dtype=float)
+                        for lm_key, mp_terms in gaunt_grouped[(ell, m, ellp)]:
+                            if len(mp_terms) == 1:
+                                mp0, g0 = mp_terms[0]
+                                F_lm += (g0 * xi_use[lm_key]) * phi_lp[mp0]
+                            else:
+                                comb = mp_terms[0][1] * phi_lp[mp_terms[0][0]]
+                                for mp_k, g_k in mp_terms[1:]:
+                                    comb = comb + g_k * phi_lp[mp_k]
+                                F_lm += xi_use[lm_key] * comb
+                    term = np.fft.rfftn(F_lm) * (n_grid * pref_lp)
+                    if ellp == 0 and leg_s is not None and (ell, m) in leg_s:
+                        term = term * leg_s[(ell, m)]
+                    cube = cube + ylm_k[(ell, m)] * term
+                    if ellp == 0 and t_diag is not None and (ell, m) in diag_c:
+                        cube = cube + ylm_k[(ell, m)] * (diag_c[(ell, m)] * t_diag)
+                part = (sigma_los * np.imag(cube)) if (ell % 2) else np.real(cube)
+                p3d = (4.0 * np.pi) * R * part * oms
+                if want_s == "cubes":
+                    acc_cubes[ell] += amp * p3d
+                    continue
+                binned = (
+                    np.bincount(
+                        bin_idx[sel],
+                        weights=(p3d.ravel() * k1dweights)[sel],
+                        minlength=n_out,
+                    )
+                    / w_bin
+                )
+                rows = slice(i_ell * n_out, (i_ell + 1) * n_out)
+                if mask is None and not accumulate:
+                    matrix[rows, col_idx] = np.nan_to_num(binned)
+                else:
+                    matrix[rows, col_idx] += np.nan_to_num(binned)
 
     col_j = None
     col_gj = None
@@ -2057,10 +2261,12 @@ def _execute_mesh_window(
             else:
                 sel_g = None
                 extra_g = scale_list[g]
-            for j in range(len(k_in_np)):
+            for j in range(n_in):
                 if col_gj is not None and (g, j) not in col_gj:
                     continue
                 if col_j is not None and j not in col_j:
+                    continue
+                if not np.any(in_shell[j]):
                     continue
                 if sel_g is not None and not np.any(in_shell[j] & sel_g):
                     continue
@@ -2076,21 +2282,14 @@ def _execute_mesh_window(
                     raise ValueError(
                         f"in_bin_weights({j},{g}) shape {cube_g.shape} != {shape}"
                     )
-                xi_g, _ = _yamamoto_xi_kernels(
-                    cube_g,
-                    xhat,
-                    ells_out_t,
-                    deconvolve_mas=deconvolve_mas,
-                    wh_safe=wh_safe,
-                )
+                xi_g = _build_xi_pair(cube_g)
                 if sel_g is not None:
                     in_mask = sel_g
                 else:
-                    # α_LM² weights every shell mode; add κ=0 once.
                     in_mask = in_shell[j] if g == 0 else empty_in
                 _fill_from_xi(
                     xi_g,
-                    _theory_ifft(j, extra=extra_g),
+                    _theory_phis(j, extra=extra_g),
                     j,
                     accumulate=True,
                     in_mask=in_mask,
@@ -2098,51 +2297,60 @@ def _execute_mesh_window(
                 if progress is not None:
                     progress()
     elif weight_list is None:
-        for j in range(len(k_in_np)):
+        for j in range(n_in):
             if col_j is not None and j not in col_j:
                 continue
             if col_gj is not None and j not in {jj for _, jj in col_gj}:
                 continue
-            _fill_from_xi(xi, _theory_ifft(j), j)
+            if not np.any(in_shell[j]):
+                if progress is not None:
+                    progress()
+                continue
+            _fill_from_xi(xi_pair, _theory_phis(j), j)
             if progress is not None:
                 progress()
     else:
-        j_iter = range(len(k_in_np))
+        j_iter = [j for j in range(n_in) if np.any(in_shell[j])]
         if col_j is not None:
             j_iter = [j for j in j_iter if j in col_j]
-        xi_t_list = {j: _theory_ifft(j) for j in j_iter}
+        phis_list = {j: _theory_phis(j) for j in j_iter}
         for g, w_g in enumerate(weight_list):
             if not np.any(group_masks[g]):
                 continue
-            xi_g, _ = _yamamoto_xi_kernels(
-                w_g, xhat, ells_out_t, deconvolve_mas=deconvolve_mas, wh_safe=wh_safe
-            )
-            for j, xi_t in xi_t_list.items():
+            xi_g = _build_xi_pair(w_g)
+            for j, phis_j in phis_list.items():
                 if col_gj is not None and (g, j) not in col_gj:
                     continue
-                _fill_from_xi(xi_g, xi_t, j, mask=group_masks[g])
+                _fill_from_xi(xi_g, phis_j, j, mask=group_masks[g])
 
     shot_offset = None
-    if want_s == "matrix" and map_m2 is not None and columns is None:
-        # exact b=b' diagonal: replace the model's own diagonal (whose
-        # per-cell variance is mode_scale-suppressed) with the data's actual
-        # diagonal (the map variance).  The subtraction is per column; the
-        # data diagonal is a theory-independent monopole offset.
+    if (
+        want_s == "matrix"
+        and map_m2 is not None
+        and columns is None
+        and 0 in ells_out_t
+        and 0 in ells_in_t
+    ):
         shot = map_sampling_shot_diagonal(
             ps,
-            weights=weights,
+            weights=w1,
             mode_scale=ms,
             map_m2=map_m2,
             k_in=k_in_np,
         )
-        if shot["cols"].shape != (len(k_in_np), n_out):
+        if shot["cols"].shape != (n_in, n_out):
             raise RuntimeError("shot diagonal column shape mismatch")
-        matrix[0:n_out, :] -= shot["cols"].T
+        i_out0 = ells_out_t.index(0)
+        i_in0 = ells_in_t.index(0)
+        matrix[
+            i_out0 * n_out : (i_out0 + 1) * n_out,
+            i_in0 * n_in : (i_in0 + 1) * n_in,
+        ] -= shot["cols"].T
         shot_offset = shot["offset"]
 
     if want_s == "cubes":
         return acc_cubes
-    return DiscreteShellWindowMatrix(
+    mat = DiscreteShellWindowMatrix(
         matrix=matrix,
         k_in=k_in_np,
         k_out=k_eff,
@@ -2152,6 +2360,9 @@ def _execute_mesh_window(
         ells_out=ells_out_t,
         offset=shot_offset,
     )
+    if do_wa and columns is None:
+        mat.resum_input_odd_wide_angle(los=los_use, d=1.0, ells_even=ells_in_req)
+    return mat
 
 
 def build_mesh_window_matrix(
@@ -2159,12 +2370,17 @@ def build_mesh_window_matrix(
     k_in: ArrayLike,
     *,
     weights: ArrayLike,
+    weights_2: ArrayLike | None = None,
     ells: Sequence[int] = (0, 2, 4),
+    ells_in: Sequence[int] | None = None,
+    los: str | None = None,
+    wide_angle: bool = False,
     mode_scale: ArrayLike | None = None,
     out_mode_scale: ArrayLike | None = None,
     deconvolve_mas: bool = False,
     w_mas: ArrayLike | None = None,
     renorm_weights: ArrayLike | None = None,
+    renorm_weights_2: ArrayLike | None = None,
     map_m2: ArrayLike | None = None,
     out_bin_weights: Sequence[ArrayLike] | None = None,
     out_group_index: ArrayLike | None = None,
@@ -2177,165 +2393,53 @@ def build_mesh_window_matrix(
     column_empty: Callable[[int, int], bool] | None = None,
 ) -> DiscreteShellWindowMatrix:
     r"""
-    Exact mesh-level (FFT) window matrix for a local-LOS Yamamoto estimator.
+    Exact mesh-level (FFT) multipole window matrix for a local-LOS Yamamoto estimator.
 
     Replaces the smooth (Hankel/Wigner) continuous layer with the estimator's
-    own mesh response.  For a windowed isotropic theory with selection
-    :math:`w(x)` and the observer of ``ps.los_observer`` (:math:`\hat n(x)`
-    from ``ps.los_xhat``), the estimator's 3D multipole cube has the exact
-    ensemble mean
+    own mesh response, mapping continuous theory multipoles
+    :math:`P_{\ell'}(k_{\mathrm{in}})` (``ells_in``) to estimator multipoles
+    :math:`P_\ell(k_{\mathrm{out}})` (``ells``) for **any** local line of sight
+    :math:`\hat n(x)` and arbitrary auto or cross selection weights
+    :math:`(w_1, w_2)`:
 
     .. math::
 
         \langle P_\ell^{3D}(\mathbf k)\rangle
         =
-        4\pi R \sum_m Y_{\ell m}(\hat k)\,
-        \bigl[\mathrm{FFT}[w\,Y_{\ell m}(\hat n(x))]\,
-        \mathrm{FFT}[w]^* \;\circledast\; (t\,P_0)\bigr](\mathbf k),
+        4\pi R \sum_{m=-\ell}^{\ell} Y_{\ell m}(\hat k)
+        \sum_{\ell', j} P_{\ell'}(k_{\mathrm{in},j})
+        \frac{4\pi}{2\ell'+1} \sum_{m'=-\ell'}^{\ell'}
+        \mathrm{Re/Im}\!\Bigl[
+          \mathrm{FFT}\bigl(Q_{\ell m,\ell' m'}(\mathbf s)\,
+          \Phi_{\ell' m'}^{(j)}(\mathbf s)\bigr)
+        \Bigr](\mathbf k)\,O(\mathbf k),
 
-    with :math:`R` the weight renorm and ``mode_scale`` :math:`t` multiplying
-    the theory inside the convolution.  Each matrix column is the estimator's
-    response to a **unit theory shell** at ``k_in[j]`` — the kernel convolved
-    with the shell indicator — binned with the estimator's :math:`|k|` shells
-    and ``k1dweights``, so ``apply({0: P_0(k_in)})`` returns the windowed
-    multipoles.
+    factored through exact real Gaunt coefficients
+    :math:`Y_{\ell m}Y_{\ell' m'}=\sum_{L,M} G^{\ell m,\ell' m'}_{LM}Y_{LM}`
+    so only the unique real-space window kernels :math:`Q_{LM}(\mathbf s)` are
+    computed.
 
-    Exact for **any** LOS: the varying :math:`\hat n(x)` of a true lightcone
-    observer is fully contained in :math:`Y_{\ell m}(\hat n(x))`; the
-    discrete-:math:`\mu` projector of the smooth path is the
-    :math:`1/d\to 0` limit (constant :math:`\hat n` reduces the matrix to the
-    discrete-μ binning of :math:`(2\ell+1)L_\ell(\hat k\cdot\hat n)|w̃|^2`).
-
-    Input multipoles: isotropic monopole only (``ells_in = (0,)``) — the
-    response to :math:`\ell'>0` input would require an angular mesh injection
-    (pypower ``MeshFFTWindow``-style; not implemented).  The matrix therefore
-    maps :math:`P_0(k_{\mathrm{in}})\to P_\ell(k_{\mathrm{out}})`, which is
-    sufficient for no-RSD theories (test 04).
-
-    For a CIC (or other MAS) deposit of off-grid map cells the exact response
-    factors as :math:`|W_{\mathrm{MAS}}(k)|^2` at the **output** mode times a
-    convolution against the **raw** cell comb (no MAS).  Pass
-    ``out_mode_scale = W_MAS(k)^2``, ``deconvolve_mas=True`` and
-    ``w_mas = W_MAS(k)``, and keep only map-sampling (etc.) in
-    ``mode_scale``.  Default behaviour (``out_mode_scale=None``,
-    ``deconvolve_mas=False``) is unchanged.
-
-    Parameters
-    ----------
-    ps :
-        FieldPowerSpectrum-like object with ``k_vec``, ``k_mode``,
-        ``x_vec``, ``los_observer`` (local ``los``) and the estimator's
-        ``k1dbins`` / ``k1dweights``.
-    k_in : array_like
-        Fine theory :math:`|k|` nodes (matrix columns).
-    weights : array_like
-        The selection cube :math:`w` that multiplies the data in the
-        estimator FFT (e.g. ``weights_1`` = lightcone counts).
-    ells : sequence of int, default (0, 2, 4)
-        Output multipoles (matrix rows).
-    mode_scale : array_like, optional
-        Same-k transfer on the **inner** (theory) mode ``q`` (e.g. the
-        map-sampling kernel).  Do not put ``W_MAS^2`` here when using
-        ``out_mode_scale`` / ``deconvolve_mas``.
-    out_mode_scale : array_like, optional
-        Per-Cartesian-mode factor on the 3D response at the **output**
-        mode ``k`` before ``|k|``-shell binning (e.g. ``W_MAS(k)^2``).
-    deconvolve_mas : bool, default False
-        Divide ``FFT(weights)`` by ``w_mas`` to recover the raw cell comb.
-    w_mas : array_like, optional
-        MAS window ``W_hat(k)`` on the rFFT grid (not squared).  Required
-        when ``deconvolve_mas`` is True.
-    renorm_weights : array_like, optional
-        Weights used only for ``R = power_weights_renorm`` (defaults to
-        ``weights``).  Use the estimator's CIC counts here when
-        ``weights`` is a raw/NGP comb.
-    map_m2 : array_like, optional
-        Per-cell map second moments :math:`m_b^2` (the cells that
-        ``grid_data_to_field`` regrids, in the ``ps.pix_coor_in_box`` order).
-        When given, the matrix includes the **Poisson-limit** map-sampling
-        shot diagonal (see :func:`map_sampling_shot_diagonal`).  This is the
-        Poisson estimate of a sub-Poissonian per-cell term and **must not
-        be applied** as a lightcone P0 correction — it over-corrects.
-        Kept for diagnostics / unit tests only.  Off by default.
-    out_bin_weights : sequence of arrays, optional
-        Real-space cubes, one per **output mode group** (the beam-in-kernel
-        path: per-cell :math:`\tilde B_b(\mathbf k)` on the deposit
-        comb).  Without ``out_group_index`` a group is one output
-        :math:`|k|` bin and the length must be ``n_out``.
-        ``renorm_weights`` still sets :math:`R`.  Incompatible with
-        ``map_m2``.
-    out_group_index : array_like, optional
-        Int array on the rFFT grid assigning each estimator mode to a
-        group of ``out_bin_weights`` (``-1`` = excluded).  Lets one output
-        :math:`|k|` bin be split into several kernels (e.g. by
-        :math:`|\mu|`, so the kernel keeps the beam's :math:`\hat k`
-        anisotropy).  Each group contributes additively to its bin's row,
-        with the **full** bin weight as denominator, so the shell average
-        is unchanged.
-    diag_correction : dict, optional
-        ``{(ell, m): dS}`` on the rFFT grid, added to the kernel's
-        :math:`\boldsymbol\kappa=0` term
-        (:func:`~meer21cm.multipole_ops.beam_diagonal_correction`).
-        The kernel's zero-lag value is
-        :math:`\langle wY_{\ell m}\rangle\langle w\rangle`; a real-space
-        cube can only carry a :math:`\hat k`-independent selection, so a
-        mode-dependent one (the beam) needs this additive term to get the
-        :math:`\ell>0` diagonal right.  Leakage stays on the cube kernel.
-    in_bin_weights : callable, optional
-        ``f(j, g) -> cube`` giving the selection for theory column ``j``
-        and **inner** mode group ``g`` of ``in_group_index`` (``None`` to
-        skip an empty intersection).  This is where a beam belongs: it
-        multiplies the field at the theory mode :math:`\mathbf q`, before
-        the selection, so each :math:`(|q|, \hat q)` group needs its own
-        beamed cube (:func:`~meer21cm.multipole_ops.beam_theory_cell_kernels`).
-        Groups sum into the same column.  Mutually exclusive with
-        ``out_bin_weights`` / ``map_m2``.
-    in_group_index : array_like, optional
-        Int array on the rFFT grid assigning each theory mode to a group
-        of ``in_bin_weights`` (``-1`` = excluded).  A partition: each
-        mode belongs to one group.  Alternative to ``in_group_scale``.
-    in_group_scale : sequence of arrays, optional
-        Per-group theory weights on the rFFT grid (e.g.
-        :math:`\alpha_{LM}(\hat q)^2` for a diagonal :math:`Y_{LM}`
-        expansion).  Every group sees the **whole** theory shell, scaled
-        by this array — not a partition.  Alternative to
-        ``in_group_index``.  The :math:`\boldsymbol\kappa=0` diagonal
-        correction is added once (on the first group).
-    leg_scale : dict, optional
-        ``{(ell, m): r}`` on the rFFT grid, multiplying the whole
-        :math:`\boldsymbol\kappa` profile of that leg product rather than
-        only its :math:`\boldsymbol\kappa=0` value (the ``ratio`` form of
-        :func:`~meer21cm.multipole_ops.beam_theory_diagonal_correction`).
-        Use instead of ``diag_correction`` when the correction has to
-        reach the window leakage too.
-    columns : sequence of int or (group, k_in) pairs, optional
-        Fill only these matrix columns.  Integers select theory nodes
-        ``j`` (no inner grouping).  ``(g, j)`` pairs select inner-mode
-        groups of ``in_bin_weights``.  ``None`` fills every column.
-        Chunks sum with :func:`accumulate_mesh_window_matrices`.
-        ``map_m2`` is applied only on a full (``columns is None``) build.
-
-    Returns
-    -------
-    mat : DiscreteShellWindowMatrix
-        Dense :math:`P_0(k_{\mathrm{in}})\to P_\ell(k_{\mathrm{out}})`
-        matrix.  Unbinned theory-baked cubes are
-        :func:`accumulate_mesh_window_cubes`.
-
-    References
-    ----------
-    Hand et al., 2017, AJ, 154, 199 (arXiv:1704.02357)
+    Defaults to ``ells_in=(0,)`` for backward compatibility with isotropic-only
+    callers; pass ``ells_in=(0, 2, 4)`` (or arbitrary even/odd orders) for full
+    anisotropic Kaiser / RSD window matrices, and ``wide_angle=True`` to include
+    per-voxel :math:`w_A(\mathbf x)/d(\mathbf x)` :math:`\mathcal{O}(1/d)` odd
+    wide-angle terms resummed into the even input blocks.
     """
     return _execute_mesh_window(
         ps,
         k_in,
         weights=weights,
+        weights_2=weights_2,
         ells=ells,
+        ells_in=ells_in,
+        los=los,
+        wide_angle=wide_angle,
         mode_scale=mode_scale,
         out_mode_scale=out_mode_scale,
         deconvolve_mas=deconvolve_mas,
         w_mas=w_mas,
         renorm_weights=renorm_weights,
+        renorm_weights_2=renorm_weights_2,
         map_m2=map_m2,
         out_bin_weights=out_bin_weights,
         out_group_index=out_group_index,
@@ -2355,12 +2459,17 @@ def accumulate_mesh_window_cubes(
     k_in: ArrayLike,
     *,
     weights: ArrayLike,
+    weights_2: ArrayLike | None = None,
     ells: Sequence[int] = (0, 2, 4),
+    ells_in: Sequence[int] | None = None,
+    los: str | None = None,
+    wide_angle: bool = False,
     mode_scale: ArrayLike | None = None,
     out_mode_scale: ArrayLike | None = None,
     deconvolve_mas: bool = False,
     w_mas: ArrayLike | None = None,
     renorm_weights: ArrayLike | None = None,
+    renorm_weights_2: ArrayLike | None = None,
     out_bin_weights: Sequence[ArrayLike] | None = None,
     out_group_index: ArrayLike | None = None,
     diag_correction: dict | None = None,
@@ -2371,6 +2480,7 @@ def accumulate_mesh_window_cubes(
     columns: Sequence[int] | Sequence[tuple[int, int]] | None = None,
     column_empty: Callable[[int, int], bool] | None = None,
     theory: ArrayLike | None = None,
+    theory_ells: Mapping[int, ArrayLike] | None = None,
     theory_kmu: ArrayLike | None = None,
     progress=None,
 ) -> dict[int, NDArray[np.floating]]:
@@ -2378,65 +2488,26 @@ def accumulate_mesh_window_cubes(
     Theory-baked 3D Yamamoto multipole cubes from the mesh-window operator.
 
     Same column loop as :func:`build_mesh_window_matrix`, but each column
-    is scaled by theory and **summed unbinned** on the rFFT grid instead
-    of being stored as a matrix column.  For isotropic theory
-
-    .. math::
-
-        P_\ell^{3D}(\mathbf k)
-        =
-        \sum_j P_0(k_{\mathrm{in},j})\,
-        \mathcal{R}_\ell(\mathbf k;\,S_j),
-
-    where :math:`\mathcal{R}_\ell(\mathbf k; S_j)` is the unit-shell
-    response that becomes column :math:`j` of :math:`W` after
-    :math:`|k|`-shell binning.  Consequently, with the same
-    ``k1dweights``,
-
-    .. math::
-
-        \mathrm{bin}_{|k|}[P_\ell^{3D}] = (W P_0)_\ell.
-
-    For Kaiser anisotropy pass ``theory_kmu``: the theory IFFT carries
-    :math:`P(k,\mu)` on the rFFT grid (``amp = 1``; ``theory`` unused).
-    Mesh :math:`W` still has ``ells_in = (0,)`` — anisotropic theory
-    lives on these cubes, not in ``mode_scale``.
-
-    Parameters
-    ----------
-    ps, k_in, weights, ells, mode_scale, out_mode_scale, ...
-        Same kernel arguments as :func:`build_mesh_window_matrix`.
-    theory : array_like, optional
-        Isotropic :math:`P_0(k_{\mathrm{in}})` of length ``len(k_in)``.
-        Ignored when ``theory_kmu`` is set.  If both are omitted every
-        column contributes with amplitude 1 (sum of unit shells).
-    theory_kmu : array_like, optional
-        Anisotropic :math:`P(k,\mu)` on the rFFT grid (same shape as
-        ``ps.k_mode``).  Typical source:
-        :meth:`~meer21cm.model.ModelPowerSpectrum.power_kmu`.
-    columns, column_empty, progress
-        Column subset, skip-empty callback, and per-column progress hook
-        (same as the validation 3D accumulator).
-
-    Returns
-    -------
-    acc : dict
-        ``{ell: ndarray}`` on the rFFT grid.
-
-    References
-    ----------
-    Hand et al., 2017, AJ, 154, 199 (arXiv:1704.02357)
+    is scaled by theory (``theory_ells={ell': P_ell'(k_in)}`` for local-LOS
+    multipoles, 1D ``theory`` for isotropic ``ells_in=(0,)``, or legacy 3D
+    ``theory_kmu``) and **summed unbinned** on the rFFT grid instead of being
+    stored as a matrix column.
     """
     return _execute_mesh_window(
         ps,
         k_in,
         weights=weights,
+        weights_2=weights_2,
         ells=ells,
+        ells_in=ells_in,
+        los=los,
+        wide_angle=wide_angle,
         mode_scale=mode_scale,
         out_mode_scale=out_mode_scale,
         deconvolve_mas=deconvolve_mas,
         w_mas=w_mas,
         renorm_weights=renorm_weights,
+        renorm_weights_2=renorm_weights_2,
         out_bin_weights=out_bin_weights,
         out_group_index=out_group_index,
         diag_correction=diag_correction,
@@ -2447,6 +2518,7 @@ def accumulate_mesh_window_cubes(
         columns=columns,
         column_empty=column_empty,
         theory=theory,
+        theory_ells=theory_ells,
         theory_kmu=theory_kmu,
         want="cubes",
         progress=progress,
@@ -2668,7 +2740,12 @@ def build_mesh_window_mas_out(
     k_in: ArrayLike,
     *,
     renorm_weights: ArrayLike,
+    renorm_weights_2: ArrayLike | None = None,
+    weights_2: ArrayLike | None = None,
     ells: Sequence[int] = (0, 2, 4),
+    ells_in: Sequence[int] | None = None,
+    los: str | None = None,
+    wide_angle: bool = False,
     mode_scale: ArrayLike | None = None,
     particle_mass: ArrayLike | None = None,
     raw_comb: ArrayLike | None = None,
@@ -2794,7 +2871,17 @@ def build_mesh_window_mas_out(
         beam_ylm=beam_ylm,
         beam_ylm_lmax=beam_ylm_lmax,
     )
-    return build_mesh_window_matrix(ps, k_in, columns=columns, **kw)
+    return build_mesh_window_matrix(
+        ps,
+        k_in,
+        weights_2=weights_2,
+        renorm_weights_2=renorm_weights_2,
+        ells_in=ells_in,
+        los=los,
+        wide_angle=wide_angle,
+        columns=columns,
+        **kw,
+    )
 
 
 def tapered_theory_beam_kernels(
@@ -2963,9 +3050,15 @@ def accumulate_mesh_window_mas_out_cubes(
     k_in: ArrayLike,
     *,
     renorm_weights: ArrayLike,
+    renorm_weights_2: ArrayLike | None = None,
+    weights_2: ArrayLike | None = None,
     theory: ArrayLike | None = None,
+    theory_ells: Mapping[int, ArrayLike] | None = None,
     theory_kmu: ArrayLike | None = None,
     ells: Sequence[int] = (0, 2, 4),
+    ells_in: Sequence[int] | None = None,
+    los: str | None = None,
+    wide_angle: bool = False,
     mode_scale: ArrayLike | None = None,
     particle_mass: ArrayLike | None = None,
     raw_comb: ArrayLike | None = None,
@@ -3010,7 +3103,13 @@ def accumulate_mesh_window_mas_out_cubes(
     return accumulate_mesh_window_cubes(
         ps,
         k_in,
+        weights_2=weights_2,
+        renorm_weights_2=renorm_weights_2,
+        ells_in=ells_in,
+        los=los,
+        wide_angle=wide_angle,
         theory=theory,
+        theory_ells=theory_ells,
         theory_kmu=theory_kmu,
         columns=columns,
         progress=progress,
@@ -3023,7 +3122,12 @@ def predict_mesh_windowed_multipoles(
     k_in: ArrayLike | None = None,
     *,
     renorm_weights: ArrayLike,
+    renorm_weights_2: ArrayLike | None = None,
+    weights_2: ArrayLike | None = None,
     ells: Sequence[int] = (0, 2, 4),
+    ells_in: Sequence[int] | None = None,
+    los: str | None = None,
+    wide_angle: bool = False,
     mode_scale: ArrayLike | None = None,
     particle_mass: ArrayLike | None = None,
     raw_comb: ArrayLike | None = None,
@@ -3038,12 +3142,13 @@ def predict_mesh_windowed_multipoles(
     beam_ylm_lmax: int = 2,
     n_k_in: int = 80,
     nmu: int = 64,
+    which: str = "auto_1",
 ) -> dict[int, NDArray[np.floating]]:
     """
-    One-shot MAS-out mesh window applied to the isotropic theory monopole.
+    One-shot MAS-out mesh window applied to theory multipoles.
 
     Theory is ``get_theory_multipoles_kmu`` of ``ps`` on the matrix
-    ``k_in``.  Returns ``{ell: P_ell(k_out)}``.
+    ``k_in`` for ``mat.ells_in``.  Returns ``{ell: P_ell(k_out)}``.
     """
     if k_in is None:
         k_in = propose_mesh_k_in(ps, n=int(n_k_in))
@@ -3052,7 +3157,12 @@ def predict_mesh_windowed_multipoles(
         ps,
         k_in_np,
         renorm_weights=renorm_weights,
+        renorm_weights_2=renorm_weights_2,
+        weights_2=weights_2,
         ells=ells,
+        ells_in=ells_in,
+        los=los,
+        wide_angle=wide_angle,
         mode_scale=mode_scale,
         particle_mass=particle_mass,
         raw_comb=raw_comb,
@@ -3066,7 +3176,7 @@ def predict_mesh_windowed_multipoles(
         beam_ylm=beam_ylm,
         beam_ylm_lmax=beam_ylm_lmax,
     )
-    theory0 = ps.get_theory_multipoles_kmu(mat.k_in, ells=(0,), nmu=int(nmu))["P_ell"][
-        0
-    ]
-    return mat.apply({0: theory0})
+    p_in = ps.get_theory_multipoles_kmu(
+        mat.k_in, ells=mat.ells_in, nmu=int(nmu), which=which
+    )["P_ell"]
+    return mat.apply(p_in)
