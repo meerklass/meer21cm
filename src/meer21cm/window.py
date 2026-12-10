@@ -2580,6 +2580,7 @@ def _mas_out_kernel_kwargs(
     mode_scale=None,
     particle_mass=None,
     raw_comb=None,
+    deconvolve_mas=False,
     out_mode_scale_extra=None,
     beam_at_output_mode=False,
     beam_at_theory_mode=False,
@@ -2597,8 +2598,10 @@ def _mas_out_kernel_kwargs(
     beam_at_output_mode = bool(beam_at_output_mode)
     beam_at_theory_mode = bool(beam_at_theory_mode)
     beam_diag_as_ratio = bool(beam_diag_as_ratio)
+    deconvolve_mas = bool(deconvolve_mas)
 
-    w_mas2 = fourier_window_for_assignment(ps.box_ndim, ps.grid_scheme) ** 2
+    w_mas = fourier_window_for_assignment(ps.box_ndim, ps.grid_scheme)
+    w_mas2 = w_mas**2
     out_bin_weights = None
     out_group_index = None
     diag_correction = None
@@ -2608,6 +2611,13 @@ def _mas_out_kernel_kwargs(
     leg_scale = None
     if beam_ylm and not beam_at_theory_mode:
         raise ValueError("beam_ylm requires beam_at_theory_mode")
+    if deconvolve_mas and (
+        beam_at_theory_mode or beam_at_output_mode or raw_comb is not None
+    ):
+        raise ValueError(
+            "deconvolve_mas=True in MAS-at-output cannot be combined with "
+            "beam_at_theory_mode, beam_at_output_mode, or raw_comb"
+        )
     if beam_at_theory_mode:
         if raw_comb is not None:
             raise ValueError("beam_at_theory_mode cannot be combined with raw_comb")
@@ -2707,6 +2717,8 @@ def _mas_out_kernel_kwargs(
                 l_max_beam=beam_l_max,
                 cell_mass=edge,
             )
+    elif deconvolve_mas:
+        kernel = np.asarray(renorm_weights, dtype=float)
     elif raw_comb is None:
         kernel = ngp_raw_cell_comb(ps, particle_mass=particle_mass)
     else:
@@ -2724,6 +2736,8 @@ def _mas_out_kernel_kwargs(
         ells=ells,
         mode_scale=mode_scale,
         out_mode_scale=w_mas2,
+        deconvolve_mas=deconvolve_mas,
+        w_mas=w_mas if deconvolve_mas else None,
         renorm_weights=renorm_weights,
         out_bin_weights=out_bin_weights,
         out_group_index=out_group_index,
@@ -2749,6 +2763,7 @@ def build_mesh_window_mas_out(
     mode_scale: ArrayLike | None = None,
     particle_mass: ArrayLike | None = None,
     raw_comb: ArrayLike | None = None,
+    deconvolve_mas: bool = False,
     out_mode_scale_extra: ArrayLike | None = None,
     beam_at_output_mode: bool = False,
     beam_at_theory_mode: bool = False,
@@ -2860,6 +2875,7 @@ def build_mesh_window_mas_out(
         mode_scale=mode_scale,
         particle_mass=particle_mass,
         raw_comb=raw_comb,
+        deconvolve_mas=deconvolve_mas,
         out_mode_scale_extra=out_mode_scale_extra,
         beam_at_output_mode=beam_at_output_mode,
         beam_at_theory_mode=beam_at_theory_mode,
@@ -3062,6 +3078,7 @@ def accumulate_mesh_window_mas_out_cubes(
     mode_scale: ArrayLike | None = None,
     particle_mass: ArrayLike | None = None,
     raw_comb: ArrayLike | None = None,
+    deconvolve_mas: bool = False,
     out_mode_scale_extra: ArrayLike | None = None,
     beam_at_output_mode: bool = False,
     beam_at_theory_mode: bool = False,
@@ -3089,6 +3106,7 @@ def accumulate_mesh_window_mas_out_cubes(
         mode_scale=mode_scale,
         particle_mass=particle_mass,
         raw_comb=raw_comb,
+        deconvolve_mas=deconvolve_mas,
         out_mode_scale_extra=out_mode_scale_extra,
         beam_at_output_mode=beam_at_output_mode,
         beam_at_theory_mode=beam_at_theory_mode,
@@ -3131,6 +3149,7 @@ def predict_mesh_windowed_multipoles(
     mode_scale: ArrayLike | None = None,
     particle_mass: ArrayLike | None = None,
     raw_comb: ArrayLike | None = None,
+    deconvolve_mas: bool = False,
     out_mode_scale_extra: ArrayLike | None = None,
     beam_at_output_mode: bool = False,
     beam_at_theory_mode: bool = False,
@@ -3166,6 +3185,7 @@ def predict_mesh_windowed_multipoles(
         mode_scale=mode_scale,
         particle_mass=particle_mass,
         raw_comb=raw_comb,
+        deconvolve_mas=deconvolve_mas,
         out_mode_scale_extra=out_mode_scale_extra,
         beam_at_output_mode=beam_at_output_mode,
         beam_at_theory_mode=beam_at_theory_mode,

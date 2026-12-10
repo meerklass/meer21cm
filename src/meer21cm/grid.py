@@ -1241,19 +1241,55 @@ class LightconeGriddingMixin:
         map_weighted_sum = None
         hi_weights_sum = None
         pixel_counts_sum = None
+        shift = float(self.interlace_shift)
+        do_interlace = shift != 0.0
+        map_weighted_sum_s = None
+        hi_weights_sum_s = None
+        pixel_counts_sum_s = None
         for sel in batch_sel:
-            hi_map_i, hi_weights_i, pixel_counts_i = self._grid_data_to_field(sel)
+            map_i, hi_weights_i, pixel_counts_i = self._grid_data_to_field(
+                sel, shift=0.0, average=False
+            )
             if map_weighted_sum is None:
-                map_weighted_sum = np.zeros_like(hi_map_i)
+                map_weighted_sum = np.zeros_like(map_i)
                 hi_weights_sum = np.zeros_like(hi_weights_i)
                 pixel_counts_sum = np.zeros_like(pixel_counts_i)
-            map_weighted_sum += hi_map_i * hi_weights_i
+            map_weighted_sum += map_i
             hi_weights_sum += hi_weights_i
             pixel_counts_sum += pixel_counts_i
+            if do_interlace:
+                map_is, hi_weights_is, pixel_counts_is = self._grid_data_to_field(
+                    sel, shift=shift, average=False
+                )
+                if map_weighted_sum_s is None:
+                    map_weighted_sum_s = np.zeros_like(map_is)
+                    hi_weights_sum_s = np.zeros_like(hi_weights_is)
+                    pixel_counts_sum_s = np.zeros_like(pixel_counts_is)
+                map_weighted_sum_s += map_is
+                hi_weights_sum_s += hi_weights_is
+                pixel_counts_sum_s += pixel_counts_is
+        if do_interlace:
+            real_dtype = real_dtype_from_array(self.data)
+            map_weighted_sum = np.asarray(
+                interlace_two_fields(map_weighted_sum, map_weighted_sum_s, shift),
+                dtype=real_dtype,
+            )
+            hi_weights_sum = np.asarray(
+                interlace_two_fields(hi_weights_sum, hi_weights_sum_s, shift),
+                dtype=real_dtype,
+            )
+            pixel_counts_sum = np.asarray(
+                interlace_two_fields(pixel_counts_sum, pixel_counts_sum_s, shift),
+                dtype=real_dtype,
+            )
         with np.errstate(divide="ignore", invalid="ignore"):
-            hi_map_rg = np.nan_to_num(map_weighted_sum / hi_weights_sum)
+            hi_map_rg = np.where(
+                hi_weights_sum != 0,
+                map_weighted_sum / hi_weights_sum,
+                0.0,
+            ).astype(real_dtype_from_array(self.data), copy=False)
         self.field_1 = hi_map_rg
-        self.weights_1 = pixel_counts_sum.astype(float)
+        self.weights_1 = hi_weights_sum.astype(float)
         self.unitless_1 = False
         include_beam = np.array(self.include_beam)
         include_beam[0] = True
@@ -1263,7 +1299,7 @@ class LightconeGriddingMixin:
         self.include_sky_sampling = include_sky_sampling
         return hi_map_rg, hi_weights_sum, pixel_counts_sum
 
-    def _grid_data_to_field(self, partial_sel):
+    def _grid_data_to_field(self, partial_sel, shift=0.0, average=True):
         num_pix = (self.W_HI.sum(-1) > 0).sum()
         data_particle = self.data[self.W_HI.sum(-1) > 0]
         weights_particle = self.w_HI[self.W_HI.sum(-1) > 0]
@@ -1288,22 +1324,10 @@ class LightconeGriddingMixin:
             grid_scheme=self.grid_scheme,
             particle_mass=data_particle,
             particle_weights=weights_particle,
+            average=average,
+            shift=shift,
             compensate=False,  # compensate should be at model level
         )
-        if float(self.interlace_shift) != 0.0:
-            hi_map_rg2, _, _ = project_particle_to_regular_grid(
-                pix_coor_in_box,
-                self.box_len,
-                self.box_ndim,
-                grid_scheme=self.grid_scheme,
-                particle_mass=data_particle,
-                particle_weights=weights_particle,
-                compensate=False,  # compensate should be at model level
-                shift=self.interlace_shift,
-            )
-            hi_map_rg = interlace_two_fields(
-                hi_map_rg, hi_map_rg2, self.interlace_shift
-            )
         hi_map_rg = np.asarray(hi_map_rg, dtype=real_dtype)
         hi_weights_rg = np.asarray(hi_weights_rg, dtype=real_dtype)
         return hi_map_rg, hi_weights_rg, pixel_counts_hi_rg

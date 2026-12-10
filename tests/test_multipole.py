@@ -602,3 +602,121 @@ def test_multipole_mesh_kaiser_uses_w_ell_without_rebuild():
             rtol=1e-12,
             atol=1e-12 * max(float(np.max(np.abs(mat.matrix))), 1.0),
         )
+
+
+def test_multipole_nnb_uses_mas_out_deconvolve_and_from_ps_overrides():
+    """Curved-sky lightcones use MAS-out (incl. nnb) with deconvolve_mas default."""
+    box_ndim = (12, 12, 12)
+    box_len = (120.0, 120.0, 120.0)
+    rng = np.random.default_rng(7)
+    pix = rng.uniform(10.0, 110.0, size=(64, 3))
+    w = _cic_blob(box_ndim)
+
+    for scheme in ("nnb", "cic", "tsc"):
+        mps = MultipolePowerSpectrum(
+            field_1=np.ones(box_ndim, dtype="f8"),
+            box_len=box_len,
+            weights_grid_1=w,
+            los="endpoint",
+            los_observer=_FAR_OBS,
+            kaiser_rsd=False,
+            window="mesh",
+            window_ells=(0, 2),
+            grid_scheme=scheme,
+            n_k_in=8,
+        )
+        mps._pix_coor_in_cartesian = pix.copy()
+        mps.box_origin = np.zeros(3, dtype=float)
+        mps.weights_1 = w
+        mps = _configure_bins(mps, k_hi=0.20)
+
+        assert mps._use_mas_out() is True
+        kw = mps._mesh_operator_kwargs()
+        w_mas = fourier_window_for_assignment(box_ndim, scheme)
+        assert kw["deconvolve_mas"] is True
+        assert np.allclose(kw["w_mas"], w_mas)
+        assert np.allclose(kw["out_mode_scale"], w_mas**2)
+
+        # Switching window_deconvolve_mas=False falls back to NGP raw comb and marks stale
+        mps.run_window_matrix()
+        assert mps._window_stale is False
+        mps.window_deconvolve_mas = False
+        assert mps._window_stale is True
+        kw_ngp = mps._mesh_operator_kwargs()
+        assert kw_ngp["deconvolve_mas"] is False
+        assert kw_ngp["w_mas"] is None
+        assert np.allclose(kw_ngp["out_mode_scale"], w_mas**2)
+
+        # flat_sky=True disables MAS-out
+        mps.flat_sky = True
+        assert mps._use_mas_out() is False
+
+    # from_power_spectrum accepts explicit k1dbins / k1dweights / interlace_shift overrides
+    src = _make_mps(grid_scheme="cic", interlace_shift=0.5)
+    new_bins = np.linspace(0.05, 0.20, 5)
+    new_kw = np.ones_like(src.k_mode, dtype=float)
+    new_kw[0, 0, 0] = 0.0
+    got = MultipolePowerSpectrum.from_power_spectrum(
+        src,
+        k1dbins=new_bins,
+        k1dweights=new_kw,
+        window_deconvolve_mas=False,
+    )
+    assert np.allclose(got.k1dbins, new_bins)
+    assert np.allclose(got.k1dweights, new_kw)
+    assert got.interlace_shift == pytest.approx(0.5)
+    assert got.window_deconvolve_mas is False
+
+
+def test_multipole_mas_runtime_warnings(caplog):
+    """Runtime warnings fire for short-axis taper, mean_center_1, nnb, and coarse Nyquist."""
+    box_ndim = (12, 16, 16)
+    # Large box_len along x gives k_nyq_x = pi / (600/12) ~ 0.0628; use 700 -> 0.0538 < 0.06
+    box_len = (700.0, 200.0, 200.0)
+    rng = np.random.default_rng(3)
+    pix = rng.uniform(20.0, 180.0, size=(32, 3))
+    w = _cic_blob(box_ndim)
+
+    # 1. Short-axis post-deposit taper + mean_center_1=True
+    mps_tap = MultipolePowerSpectrum(
+        field_1=np.ones(box_ndim, dtype="f8"),
+        box_len=(60.0, 80.0, 80.0),
+        weights_grid_1=w,
+        mean_center_1=True,
+        los="endpoint",
+        los_observer=_FAR_OBS,
+        kaiser_rsd=False,
+        window="mesh",
+        window_ells=(0,),
+        window_taper_axes=(0,),
+        grid_scheme="cic",
+        n_k_in=8,
+    )
+    mps_tap = _configure_bins(mps_tap, k_hi=0.22)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="meer21cm.multipole"):
+        mps_tap._mesh_operator_kwargs()
+    assert "mean_center_1=True" in caplog.text
+    assert "short axis" in caplog.text
+
+    # 2. Curved-sky lightcone with nnb + coarse unbeamed Nyquist (< 0.06 Mpc^-1)
+    mps_lc = MultipolePowerSpectrum(
+        field_1=np.ones(box_ndim, dtype="f8"),
+        box_len=box_len,
+        weights_grid_1=w,
+        los="endpoint",
+        los_observer=_FAR_OBS,
+        kaiser_rsd=False,
+        window="mesh",
+        window_ells=(0,),
+        grid_scheme="nnb",
+        n_k_in=8,
+    )
+    mps_lc._pix_coor_in_cartesian = pix
+    mps_lc.box_origin = np.zeros(3, dtype=float)
+    mps_lc = _configure_bins(mps_lc, k_hi=0.10)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="meer21cm.multipole"):
+        mps_lc._mesh_operator_kwargs()
+    assert "grid_scheme='nnb'" in caplog.text
+    assert "Coarse unbeamed PS grid" in caplog.text

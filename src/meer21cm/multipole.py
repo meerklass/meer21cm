@@ -14,11 +14,13 @@ The expensive window operator (selection, beam, map sampling, MAS) is
 Changing beam or survey settings flags the cached matrix stale; theory
 :math:`P(k,\mu)` updates automatically and is applied as ``W @ P_ell(k_in)``.
 
-Mesh windows map isotropic :math:`P_0(k_{\mathrm{in}})` only
-(``ells_in = (0,)``) when applying :math:`W`.  Kaiser :math:`P(k,\mu)`
-on the mesh path is the 3D bake :meth:`MultipolePowerSpectrum.run_model_power_3d`
-(theory IFFT carries ``power_kmu``).  Fitting Kaiser :math:`P_2,P_4`
-with a 1D matrix uses ``window='smooth'``.
+Mesh windows map theory multipoles :math:`P_{\ell'}(k_{\mathrm{in}})`
+(``window_ells_in``; default ``(0, 2, 4)`` when ``kaiser_rsd=True``,
+``(0,)`` when isotropic) to estimator multipoles :math:`P_\ell(k_{\mathrm{out}})`
+for any local line of sight :math:`\hat n(x)` and apply current theory in
+milliseconds via ``W @ P_ell(k_in)``.  3D model cubes are also available via
+:meth:`MultipolePowerSpectrum.run_model_power_3d`.  Alternatively,
+``window='smooth'`` builds the continuous Hankel/Wigner smooth window matrix.
 
 Helper functions (k-grids, beam / sampling transfers, selection fields)
 live in :mod:`meer21cm.multipole_ops`.
@@ -40,7 +42,12 @@ from .estimator import (
     MultipoleMeasurement,
     MultipoleShellMap,
 )
-from .grid import LightconeGriddingMixin, bh_taper_cube, fourier_window_for_assignment
+from .grid import (
+    LightconeGriddingMixin,
+    allowed_window_scheme,
+    bh_taper_cube,
+    fourier_window_for_assignment,
+)
 from .model import ModelPowerSpectrum
 from .multipole_ops import (
     Tracer,
@@ -1043,6 +1050,7 @@ class MultipolePowerSpectrum(
         theory_nmu=64,
         n_k_in=80,
         window_taper_axes=(),
+        window_deconvolve_mas=True,
         wide_angle=False,
         **params,
     ):
@@ -1145,6 +1153,7 @@ class MultipolePowerSpectrum(
         self.theory_nmu = int(theory_nmu)
         self.n_k_in = int(n_k_in)
         self._window_taper_axes = tuple(int(a) for a in window_taper_axes)
+        self._window_deconvolve_mas = bool(window_deconvolve_mas)
         self._window_ells_in = (
             None if window_ells_in is None else tuple(int(e) for e in window_ells_in)
         )
@@ -1250,6 +1259,17 @@ class MultipolePowerSpectrum(
     @window_taper_axes.setter
     def window_taper_axes(self, value) -> None:
         self._window_taper_axes = tuple(int(a) for a in value)
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def window_deconvolve_mas(self) -> bool:
+        """If True, deconvolve :math:`W_{\\mathrm{MAS}}` from ``weights_1`` on unbeamed lightcones."""
+        return self._window_deconvolve_mas
+
+    @window_deconvolve_mas.setter
+    def window_deconvolve_mas(self, value: bool) -> None:
+        self._window_deconvolve_mas = bool(value)
         if "window_dep_attr" in dir(self):
             self.clean_cache(self.window_dep_attr)
 
@@ -1409,13 +1429,40 @@ class MultipolePowerSpectrum(
         return np.asarray(self._renorm_weights(), dtype=float)
 
     def _use_mas_out(self) -> bool:
-        """True when the untapered lightcone uses MAS-at-output NGP kernels."""
+        """True when an untapered curved-sky lightcone uses MAS-at-output kernels."""
         if self._use_inner_mode_taper():
+            return False
+        if getattr(self, "flat_sky", False):
             return False
         pix = getattr(self, "_pix_coor_in_cartesian", None)
         if pix is None:
             return False
-        return str(self.grid_scheme).lower() != "nnb"
+        return str(self.grid_scheme).lower() in allowed_window_scheme
+
+    def _mas_particle_mass(self) -> NDArray[np.floating] | None:
+        """Per-cell map weights ``w_HI`` matching ``pix_coor_in_box``, or None if uniform."""
+        try:
+            w_hi = self.w_HI
+            W_hi = self.W_HI
+        except Exception:
+            return None
+        if w_hi is None or W_hi is None:
+            return None
+        active = np.asarray(W_hi).sum(-1) > 0
+        if not np.any(active):
+            return None
+        w_act = np.asarray(w_hi, dtype=float)[active]
+        num_p = int(getattr(self, "num_particle_per_pixel", 1))
+        mass = np.asarray([w_act] * num_p, dtype=float).ravel()
+        try:
+            n_cell = int(np.asarray(self.pix_coor_in_box).shape[0])
+        except Exception:
+            return None
+        if mass.size != n_cell:
+            return None
+        if np.allclose(mass, 1.0, rtol=1e-7, atol=1e-7):
+            return None
+        return mass
 
     def _use_beam(self) -> bool:
         """True when a theory-mode dish beam is attached to the mesh window."""
@@ -1430,11 +1477,34 @@ class MultipolePowerSpectrum(
         ells = self.window_ells
         ells_in = self.window_ells_in
         mode_scale = self._window_mode_scale()
+        if getattr(self, "mean_center_1", False):
+            logger.warning(
+                "mean_center_1=True subtracts the weighted field mean in real space "
+                "(integral constraint), which is not modeled by the mesh window matrix "
+                "and can suppress the lowest-k bins on small volumes."
+            )
         common = dict(
             ells_in=ells_in,
             los=self.los,
             wide_angle=self.wide_angle,
         )
+        if self._use_inner_mode_taper():
+            scheme_l = str(self.grid_scheme).lower()
+            ndim_arr = np.asarray(self.box_ndim, dtype=int)
+            short_axes = [
+                (int(ax), int(ndim_arr[int(ax)]))
+                for ax in self._window_taper_axes
+                if int(ndim_arr[int(ax)]) <= 24
+            ]
+            if scheme_l != "nnb" and short_axes:
+                desc = ", ".join(f"axis {ax} (N={n})" for ax, n in short_axes)
+                logger.warning(
+                    "Post-deposit window_taper_axes on short axis with %s gridding (%s): "
+                    "taper and MAS do not commute, causing inner-mode bias. Prefer a "
+                    "pre-deposit taper applied to w_HI before grid_data_to_field().",
+                    scheme_l,
+                    desc,
+                )
         if self._use_tapered_beam():
             kw = tapered_theory_beam_kernels(
                 self,
@@ -1461,14 +1531,43 @@ class MultipolePowerSpectrum(
                 **common,
             )
         if self._use_mas_out():
+            use_beam_th = self._use_beam()
+            use_beam_out = self._beam_at_output_mode and not use_beam_th
+            scheme_l = str(self.grid_scheme).lower()
+            if scheme_l == "nnb":
+                logger.warning(
+                    "grid_scheme='nnb' (NGP) on a curved-sky lightcone has significant "
+                    "out-of-Nyquist aliasing even at |k_i| <= 0.5 k_Nyq; prefer "
+                    "grid_scheme='cic' or 'tsc' for precision multipole modelling."
+                )
+            if not use_beam_th and not use_beam_out:
+                try:
+                    min_knyq = float(np.min(np.asarray(self.k_nyquist, dtype=float)))
+                except Exception:
+                    min_knyq = np.inf
+                if np.isfinite(min_knyq) and min_knyq < 0.06:
+                    logger.warning(
+                        "Coarse unbeamed PS grid (min k_Nyquist=%.4f Mpc^-1 < 0.06): "
+                        "modes outside the PS Fourier box can contribute 1-4%% extra "
+                        "convolved power not captured on the PS mesh.",
+                        min_knyq,
+                    )
+            use_deconv = (
+                bool(self._window_deconvolve_mas)
+                and not use_beam_th
+                and not use_beam_out
+            )
+            particle_mass = None if use_deconv else self._mas_particle_mass()
             kw = _mas_out_kernel_kwargs(
                 self,
                 k_in,
                 renorm_weights=self._renorm_weights(),
                 ells=ells,
                 mode_scale=mode_scale,
-                beam_at_theory_mode=self._use_beam(),
-                beam_at_output_mode=self._beam_at_output_mode and not self._use_beam(),
+                particle_mass=particle_mass,
+                deconvolve_mas=use_deconv,
+                beam_at_theory_mode=use_beam_th,
+                beam_at_output_mode=use_beam_out,
                 beam_n_mu=self._beam_n_mu,
                 beam_n_phi=self._beam_n_phi,
                 beam_diag_correction=self._beam_diag_correction,
@@ -1907,24 +2006,40 @@ class MultipolePowerSpectrum(
                     if isinstance(omega_hi_raw, np.ndarray)
                     else omega_hi_raw
                 )
+        k1dbins_val = kwargs.pop("k1dbins", getattr(ps, "k1dbins", None))
+        k1dweights_val = kwargs.pop("k1dweights", getattr(ps, "k1dweights", None))
         obj = cls(
             field_1=ps.field_1,
             box_len=ps.box_len,
             weights_field_1=getattr(ps, "weights_field_1", None),
             weights_grid_1=weights_grid_1,
-            mean_center_1=getattr(ps, "mean_center_1", False),
-            unitless_1=getattr(ps, "unitless_1", False),
+            mean_center_1=kwargs.pop(
+                "mean_center_1", getattr(ps, "mean_center_1", False)
+            ),
+            unitless_1=kwargs.pop("unitless_1", getattr(ps, "unitless_1", False)),
             field_2=getattr(ps, "field_2", None),
             weights_field_2=getattr(ps, "weights_field_2", None),
             weights_grid_2=weights_grid_2,
-            mean_center_2=getattr(ps, "mean_center_2", False),
-            unitless_2=getattr(ps, "unitless_2", False),
-            k1dbins=getattr(ps, "k1dbins", None),
-            tracer_bias_1=getattr(ps, "tracer_bias_1", 1.0),
-            tracer_bias_2=getattr(ps, "tracer_bias_2", None),
+            mean_center_2=kwargs.pop(
+                "mean_center_2", getattr(ps, "mean_center_2", False)
+            ),
+            unitless_2=kwargs.pop("unitless_2", getattr(ps, "unitless_2", False)),
+            k1dbins=k1dbins_val,
+            tracer_bias_1=kwargs.pop(
+                "tracer_bias_1", getattr(ps, "tracer_bias_1", 1.0)
+            ),
+            tracer_bias_2=kwargs.pop(
+                "tracer_bias_2", getattr(ps, "tracer_bias_2", None)
+            ),
             kaiser_rsd=kwargs.pop("kaiser_rsd", getattr(ps, "kaiser_rsd", True)),
             grid_scheme=kwargs.pop("grid_scheme", getattr(ps, "grid_scheme", "nnb")),
-            k1dweights=getattr(ps, "k1dweights", None),
+            interlace_shift=kwargs.pop(
+                "interlace_shift", getattr(ps, "interlace_shift", 0.0)
+            ),
+            num_particle_per_pixel=kwargs.pop(
+                "num_particle_per_pixel", getattr(ps, "num_particle_per_pixel", 1)
+            ),
+            k1dweights=k1dweights_val,
             los=kwargs.pop("los", getattr(ps, "los", "endpoint")),
             los_observer=kwargs.pop("los_observer", getattr(ps, "los_observer", None)),
             **spec,
@@ -1947,14 +2062,16 @@ class MultipolePowerSpectrum(
             "_box_voxel_redshift",
             "_rot_mat_sky_to_box",
             "_flat_sky",
+            "_W_HI",
+            "_w_HI",
         ):
             val = getattr(ps, name, None)
             if val is not None:
                 setattr(obj, name, val)
         if getattr(ps, "has_resol", False):
             obj.has_resol = True
-        if getattr(ps, "k1dweights", None) is not None:
-            obj.k1dweights = ps.k1dweights
+        if k1dweights_val is not None:
+            obj.k1dweights = k1dweights_val
         w1 = getattr(ps, "weights_1", None)
         if w1 is not None:
             obj.weights_1 = w1

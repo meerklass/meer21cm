@@ -1929,3 +1929,138 @@ def test_mesh_window_far_observer_kaiser_matches_3d_conv():
     pred0 = mat0.apply({0: p_in[0]})
     p2_ref = _bin(fps, p3d_conv * 5.0 * eval_legendre(2, mu_r))
     assert float(np.nanmedian(np.abs(pred0[2] - p2_ref) / np.abs(p2_ref))) > 0.5
+
+
+@pytest.mark.parametrize("scheme", ["nnb", "cic", "tsc"])
+def test_mas_out_deconvolve_mas_matches_explicit_and_plane_wave(scheme):
+    """deconvolve_mas=True in MAS-out matches explicit build and plane-wave transfer."""
+    from meer21cm.grid import (
+        fourier_window_for_assignment,
+        project_particle_to_regular_grid,
+    )
+    from meer21cm.window import build_mesh_window_mas_out, propose_mesh_k_in
+
+    ndim = (16, 16, 16)
+    blen = (240.0, 240.0, 240.0)
+    # Dense uniform off-grid particle lattice (4 cells/axis = 64/voxel) inside [30, 210]^3
+    g1 = np.linspace(30.0, 210.0, 48, endpoint=False) + 1.875
+    gx, gy, gz = np.meshgrid(g1, g1, g1, indexing="ij")
+    pos = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+    # Smooth non-uniform cell weights (~10x contrast)
+    u = (pos - 120.0) / 90.0
+    cell_w = 0.2 + 2.0 * np.exp(-2.0 * np.sum(u**2, axis=1))
+
+    # Plane-wave transfer test: exp(i q0 . x_b) -> MAS deposit -> |F0(q0)|^2 / |F0_raw(q0)|^2 == W_MAS(q0)^2
+    ix, iy, iz = 2, 3, 2
+    fps = FieldPowerSpectrum(
+        np.ones(ndim, dtype="f8"),
+        blen,
+        los="endpoint",
+        los_observer=np.array([-120.0, -120.0, 450.0]),
+        _skip_specification=True,
+    )
+    fps.grid_scheme = scheme
+    fps.pix_coor_in_box = pos
+    q0 = np.array([fps.k_vec[0][ix], fps.k_vec[1][iy], fps.k_vec[2][iz]], dtype=float)
+    ph = pos @ q0
+    m_re, w_mas_grid, _ = project_particle_to_regular_grid(
+        pos,
+        blen,
+        ndim,
+        grid_scheme=scheme,
+        particle_mass=np.cos(ph),
+        particle_weights=cell_w,
+        average=False,
+    )
+    m_im, _, _ = project_particle_to_regular_grid(
+        pos,
+        blen,
+        ndim,
+        grid_scheme=scheme,
+        particle_mass=np.sin(ph),
+        particle_weights=cell_w,
+        average=False,
+    )
+    f0_dep = np.fft.fftn(m_re + 1j * m_im, norm="forward")[ix, iy, iz]
+    f0_raw = np.sum(cell_w * np.exp(1j * ph) * np.exp(-1j * ph)) / float(np.prod(ndim))
+    w_mas_rfft = fourier_window_for_assignment(ndim, scheme)
+    w_mas2_q0 = float(w_mas_rfft[ix, iy, iz] ** 2)
+    ratio = float(np.abs(f0_dep) ** 2 / np.abs(f0_raw) ** 2)
+    assert np.isclose(
+        ratio, w_mas2_q0, rtol=3e-2
+    ), f"scheme={scheme}: realized |F0|^2/|F0_raw|^2 = {ratio:.5f} != W_MAS^2 = {w_mas2_q0:.5f}"
+
+    # API equivalence: build_mesh_window_mas_out(..., deconvolve_mas=True) == explicit build
+    fps.weights_1 = w_mas_grid
+    fps.k1dbins = np.linspace(0.03, 0.14, 5)
+    kw = np.ones_like(fps.k_mode, dtype=float)
+    kw[0, 0, 0] = 0.0
+    fps.k1dweights = kw
+    k_in = propose_mesh_k_in(fps, n=12)
+
+    mat_api = build_mesh_window_mas_out(
+        fps,
+        k_in,
+        renorm_weights=w_mas_grid,
+        ells=ELLS,
+        ells_in=ELLS,
+        los="endpoint",
+        deconvolve_mas=True,
+    )
+    mat_ref = build_mesh_window_matrix(
+        fps,
+        k_in,
+        weights=w_mas_grid,
+        renorm_weights=w_mas_grid,
+        ells=ELLS,
+        ells_in=ELLS,
+        los="endpoint",
+        out_mode_scale=w_mas_rfft**2,
+        deconvolve_mas=True,
+        w_mas=w_mas_rfft,
+    )
+    np.testing.assert_allclose(
+        mat_api.matrix,
+        mat_ref.matrix,
+        rtol=1e-12,
+        atol=1e-12 * max(float(np.max(np.abs(mat_ref.matrix))), 1.0),
+    )
+
+    # Non-uniform cell_w: unit-mass MAS-out differs significantly from weighted deconvolve_mas
+    mat_unit = build_mesh_window_mas_out(
+        fps,
+        k_in,
+        renorm_weights=w_mas_grid,
+        ells=(0,),
+        ells_in=(0,),
+        los="endpoint",
+        particle_mass=None,
+        deconvolve_mas=False,
+    )
+    mat_weighted_ngp = build_mesh_window_mas_out(
+        fps,
+        k_in,
+        renorm_weights=w_mas_grid,
+        ells=(0,),
+        ells_in=(0,),
+        los="endpoint",
+        particle_mass=cell_w,
+        deconvolve_mas=False,
+    )
+    p_cdm = 1.0 / (1.0 + (k_in / 0.05) ** 2)
+    p0_in = {0: p_cdm}
+    p_dec = mat_api.apply({0: p_cdm, 2: np.zeros_like(k_in), 4: np.zeros_like(k_in)})[0]
+    p_wngp = mat_weighted_ngp.apply(p0_in)[0]
+    p_unit = mat_unit.apply(p0_in)[0]
+    # Weighted NGP and deconvolve_mas track each other closely, while unit-mass is far off
+    assert float(np.median(np.abs(p_dec / p_wngp - 1.0))) < 0.05
+    assert float(np.median(np.abs(p_dec / p_unit - 1.0))) > 0.25
+
+    with pytest.raises(ValueError, match="deconvolve_mas=True"):
+        build_mesh_window_mas_out(
+            fps,
+            k_in,
+            renorm_weights=w_mas_grid,
+            raw_comb=w_mas_grid,
+            deconvolve_mas=True,
+        )

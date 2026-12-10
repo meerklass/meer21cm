@@ -347,3 +347,154 @@ def test_shot_noise_correction_from_gridding(window):
 def test_random_radec_in_healpix_pixels_raise_error():
     with pytest.raises(ValueError, match="hp_nside must be a power of 2, got 1023"):
         _random_radec_in_healpix_pixels(1023, 0, 42)
+
+
+@pytest.mark.parametrize("window", list(allowed_window_scheme))
+def test_compensate_and_interlace_consistency(window):
+    """compensate_grid_window_effects inverts W_MAS and interlace cancels n=+-1 aliases."""
+    shape = (12, 12, 12)
+    rng = np.random.default_rng(4)
+    field = rng.standard_normal(shape)
+    w_mas = fourier_window_for_assignment(shape, window)
+    smoothed = np.fft.irfftn(np.fft.rfftn(field) * w_mas, s=shape, axes=(0, 1, 2))
+    recovered = compensate_grid_window_effects(smoothed, grid_scheme=window)
+    np.testing.assert_allclose(recovered, field, rtol=1e-10, atol=1e-10)
+
+    # Interlacing shift=0.5 cancels the first aliased copy (k_alias = k - k_grid)
+    # on an interior uniform sub-grid (away from non-periodic box boundaries).
+    if window == "cic":
+        n = 16
+        blen = np.array([160.0, 160.0, 160.0])
+        ndim = np.array([n, n, n])
+        # Dense uniform sub-grid (4 per cell per axis) on interior cells [2, n-3]
+        # so shifting by +0.5 H never spills outside the non-periodic box.
+        g_int = (np.arange(8, 4 * (n - 2)) + 0.3) * (blen[0] / (4 * n))
+        gx, gy, gz = np.meshgrid(g_int, g_int, g_int, indexing="ij")
+        pos = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+        # Wave at alias frequency k_alias = 2*pi*(n - 3)/L -> aliases onto mode ix=3!
+        k_alias = 2.0 * np.pi * (n - 3) / blen[0]
+        # Multiply by smooth interior Hann envelope along x so boundary is periodic
+        env_x = np.sin(np.pi * (pos[:, 0] - g_int[0]) / (g_int[-1] - g_int[0])) ** 2
+        mass = env_x * np.cos(k_alias * pos[:, 0])
+        m0, _, _ = project_particle_to_regular_grid(
+            pos,
+            blen,
+            ndim,
+            grid_scheme="cic",
+            particle_mass=mass,
+            average=False,
+            shift=0.0,
+        )
+        ms, _, _ = project_particle_to_regular_grid(
+            pos,
+            blen,
+            ndim,
+            grid_scheme="cic",
+            particle_mass=mass,
+            average=False,
+            shift=0.5,
+        )
+        m_il = interlace_two_fields(m0, ms, 0.5)
+        amp_single = float(np.abs(np.fft.fftn(m0)[3, 0, 0]))
+        amp_interl = float(np.abs(np.fft.fftn(m_il)[3, 0, 0]))
+        assert amp_single > 1e-2 * np.sum(np.abs(mass)) / (n**3)
+        # Interlacing suppresses the n=-1 alias by >50x (limited only by finite Hann sidelobe)
+        assert amp_interl < 0.03 * amp_single
+
+        # Exact periodic alias cancellation to machine precision (no finite-box sidelobe)
+        x_grid = (np.arange(n) + 0.5) * (blen[0] / n)
+        f1 = np.cos(k_alias * x_grid)[:, None, None] * np.ones((1, n, n))
+        f2 = np.cos(k_alias * (x_grid - 0.5 * (blen[0] / n)))[:, None, None] * np.ones(
+            (1, n, n)
+        )
+        f_il = interlace_two_fields(f1, f2, 0.5)
+        assert float(np.abs(np.fft.fftn(f_il)[3, 0, 0])) < 1e-11 * float(
+            np.abs(np.fft.fftn(f1)[3, 0, 0])
+        )
+
+
+def test_grid_data_to_field_nonuniform_weights_and_interlacing():
+    """grid_data_to_field preserves non-uniform w_HI and linear weighted-sum interlacing."""
+    from meer21cm import MockSimulation
+    from meer21cm.util import redshift_to_freq
+
+    nu = np.linspace(redshift_to_freq(0.60), redshift_to_freq(0.45), 36)
+    common = dict(
+        nu=nu,
+        ra_range=(140.0, 160.0),
+        dec_range=(-6.0, 4.0),
+        hp_nside=64,
+        downres_factor_transverse=2.0,
+        downres_factor_radial=2.0,
+        box_buffkick=100.0,
+        grid_scheme="cic",
+        flat_sky=False,
+        precision=True,
+    )
+    ps1 = MockSimulation(batch_number=1, interlace_shift=0.0, **common)
+    ps1.get_enclosing_box()
+    active = ps1.W_HI.sum(-1) > 0
+    pix = np.asarray(ps1.pix_coor_in_box, dtype=float)
+    n_pix, n_ch = int(active.sum()), int(nu.size)
+
+    # Non-uniform map weights varying by ~5x
+    u = pix[:, 0] / float(ps1.box_len[0])
+    w_flat = 0.3 + 1.5 * u**2
+    w_hi = np.zeros_like(ps1.W_HI, dtype=float)
+    w_hi[active] = w_flat.reshape(n_pix, n_ch)
+
+    # Analytical plane wave at lattice mode (ix, iy, iz)
+    ix, iy, iz = 1, 2, 2
+    k0 = np.array([ps1.k_vec[0][ix], ps1.k_vec[1][iy], ps1.k_vec[2][iz]], dtype=float)
+    delta_flat = np.cos(pix @ k0)
+    data = np.zeros_like(ps1.W_HI, dtype=float)
+    data[active] = delta_flat.reshape(n_pix, n_ch)
+
+    ps1.w_HI = w_hi
+    ps1.data = data
+    f1, hw1, cnt1 = ps1.grid_data_to_field()
+    # weights_1 must be hi_weights_sum (not unweighted pixel_counts_sum)
+    np.testing.assert_allclose(ps1.weights_1, hw1, rtol=1e-12, atol=1e-12)
+    assert not np.allclose(hw1, cnt1)
+    # field_1 * weights_1 must equal the exact direct weighted CIC sum
+    m_ref, _, _ = project_particle_to_regular_grid(
+        pix,
+        ps1.box_len,
+        ps1.box_ndim,
+        grid_scheme="cic",
+        particle_mass=delta_flat,
+        particle_weights=w_flat,
+        average=False,
+    )
+    np.testing.assert_allclose(f1 * ps1.weights_1, m_ref, rtol=1e-12, atol=1e-12)
+
+    # Interlacing shift=0.5: batch-number invariant AND exact MAS transfer (no ratio bias!)
+    ps_il1 = MockSimulation(batch_number=1, interlace_shift=0.5, **common)
+    ps_il1.get_enclosing_box()
+    ps_il1.w_HI = w_hi
+    ps_il1.data = data
+    fi1, hwi1, _ = ps_il1.grid_data_to_field()
+
+    ps_il3 = MockSimulation(batch_number=3, interlace_shift=0.5, **common)
+    ps_il3.get_enclosing_box()
+    ps_il3.w_HI = w_hi
+    ps_il3.data = data
+    fi3, hwi3, _ = ps_il3.grid_data_to_field()
+
+    np.testing.assert_allclose(hwi1, hwi3, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(
+        fi1 * ps_il1.weights_1, fi3 * ps_il3.weights_1, rtol=1e-10, atol=1e-10
+    )
+
+    # Check plane-wave amplitude ratio vs W_CIC(k0)^2 (old ratio-interlacing was +3% to +10% off)
+    f0_il = np.fft.rfftn(fi1 * ps_il1.weights_1, norm="forward")[ix, iy, iz]
+    f0_raw = np.sum(w_flat * delta_flat * np.exp(-1j * (pix @ k0))) / float(
+        np.prod(ps_il1.box_ndim)
+    )
+    w_cic2 = float(
+        fourier_window_for_assignment(ps_il1.box_ndim, "cic")[ix, iy, iz] ** 2
+    )
+    ratio_il = float(np.abs(f0_il) ** 2 / np.abs(f0_raw) ** 2)
+    assert np.isclose(
+        ratio_il, w_cic2, rtol=2e-2
+    ), f"interlaced plane-wave ratio {ratio_il:.5f} != W_CIC^2 {w_cic2:.5f}"
