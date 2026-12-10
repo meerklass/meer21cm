@@ -2064,3 +2064,75 @@ def test_mas_out_deconvolve_mas_matches_explicit_and_plane_wave(scheme):
             raw_comb=w_mas_grid,
             deconvolve_mas=True,
         )
+
+
+def test_mas_out_deconvolve_mas_cross_weights_2():
+    """build_mesh_window_mas_out(..., deconvolve_mas=True) supports asymmetric weights_2 cross."""
+    from meer21cm.grid import fourier_window_for_assignment
+    from meer21cm.window import build_mesh_window_mas_out, propose_mesh_k_in
+
+    ndim = (10, 10, 10)
+    blen = np.array([200.0, 200.0, 200.0], dtype=float)
+    g = [np.linspace(-1.0, 1.0, n) for n in ndim]
+    X, Y, Z = np.meshgrid(*g, indexing="ij")
+    w1 = np.exp(-1.5 * (X**2 + Y**2 + Z**2))
+    w2 = np.exp(-1.5 * ((X - 0.35) ** 2 + (Y + 0.15) ** 2 + (Z - 0.25) ** 2))
+
+    fps = FieldPowerSpectrum(
+        np.zeros(ndim),
+        blen,
+        weights_1=w1,
+        weights_2=w2,
+        los="endpoint",
+        los_observer=np.array([0.0, 0.0, 600.0]),
+    )
+    fps.grid_scheme = "cic"
+    fps.k1dbins = np.linspace(0.03, 0.14, 5)
+    kw = np.ones_like(fps.k_mode, dtype=float)
+    kw[0, 0, 0] = 0.0
+    fps.k1dweights = kw
+    k_in = propose_mesh_k_in(fps, n=10)
+    w_mas = fourier_window_for_assignment(ndim, "cic")
+
+    mat_ep = build_mesh_window_mas_out(
+        fps,
+        k_in,
+        renorm_weights=w1,
+        renorm_weights_2=w2,
+        ells=(0, 1, 2, 4),
+        ells_in=(0, 2, 4),
+        los="endpoint",
+        deconvolve_mas=True,
+    )
+    ref_ep = build_mesh_window_matrix(
+        fps,
+        k_in,
+        weights=w1,
+        weights_2=w2,
+        renorm_weights=w1,
+        renorm_weights_2=w2,
+        ells=(0, 1, 2, 4),
+        ells_in=(0, 2, 4),
+        los="endpoint",
+        out_mode_scale=w_mas**2,
+        deconvolve_mas=True,
+        w_mas=w_mas,
+    )
+    np.testing.assert_allclose(mat_ep.matrix, ref_ep.matrix, rtol=1e-12, atol=1e-12)
+
+    mat_fp = build_mesh_window_mas_out(
+        fps,
+        k_in,
+        renorm_weights=w1,
+        renorm_weights_2=w2,
+        ells=(0, 1, 2, 4),
+        ells_in=(0, 2, 4),
+        los="firstpoint",
+        deconvolve_mas=True,
+    )
+    # Asymmetric footprints generate non-zero odd dipole (ell=1) that differs between endpoint/firstpoint
+    n_out = len(fps.k1dbins) - 1
+    p1_ep = mat_ep.matrix[n_out : 2 * n_out, :]
+    p1_fp = mat_fp.matrix[n_out : 2 * n_out, :]
+    assert float(np.max(np.abs(p1_ep))) > 1e-3
+    assert not np.allclose(p1_ep, p1_fp)

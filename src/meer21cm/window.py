@@ -2576,6 +2576,8 @@ def _mas_out_kernel_kwargs(
     k_in,
     *,
     renorm_weights,
+    renorm_weights_2=None,
+    weights_2=None,
     ells=(0, 2, 4),
     mode_scale=None,
     particle_mass=None,
@@ -2723,6 +2725,12 @@ def _mas_out_kernel_kwargs(
         kernel = ngp_raw_cell_comb(ps, particle_mass=particle_mass)
     else:
         kernel = np.asarray(raw_comb, dtype=float)
+    if weights_2 is not None:
+        kernel_2 = np.asarray(weights_2, dtype=float)
+    elif deconvolve_mas and renorm_weights_2 is not None:
+        kernel_2 = np.asarray(renorm_weights_2, dtype=float)
+    else:
+        kernel_2 = None
     if out_mode_scale_extra is not None:
         extra = np.asarray(out_mode_scale_extra, dtype=float)
         if extra.shape != w_mas2.shape:
@@ -2733,12 +2741,14 @@ def _mas_out_kernel_kwargs(
         w_mas2 = w_mas2 * extra
     return dict(
         weights=kernel,
+        weights_2=kernel_2,
         ells=ells,
         mode_scale=mode_scale,
         out_mode_scale=w_mas2,
         deconvolve_mas=deconvolve_mas,
         w_mas=w_mas if deconvolve_mas else None,
         renorm_weights=renorm_weights,
+        renorm_weights_2=renorm_weights_2,
         out_bin_weights=out_bin_weights,
         out_group_index=out_group_index,
         diag_correction=diag_correction,
@@ -2871,6 +2881,8 @@ def build_mesh_window_mas_out(
         ps,
         k_in,
         renorm_weights=renorm_weights,
+        renorm_weights_2=renorm_weights_2,
+        weights_2=weights_2,
         ells=ells,
         mode_scale=mode_scale,
         particle_mass=particle_mass,
@@ -2890,8 +2902,6 @@ def build_mesh_window_mas_out(
     return build_mesh_window_matrix(
         ps,
         k_in,
-        weights_2=weights_2,
-        renorm_weights_2=renorm_weights_2,
         ells_in=ells_in,
         los=los,
         wide_angle=wide_angle,
@@ -3102,6 +3112,8 @@ def accumulate_mesh_window_mas_out_cubes(
         ps,
         k_in,
         renorm_weights=renorm_weights,
+        renorm_weights_2=renorm_weights_2,
+        weights_2=weights_2,
         ells=ells,
         mode_scale=mode_scale,
         particle_mass=particle_mass,
@@ -3121,8 +3133,6 @@ def accumulate_mesh_window_mas_out_cubes(
     return accumulate_mesh_window_cubes(
         ps,
         k_in,
-        weights_2=weights_2,
-        renorm_weights_2=renorm_weights_2,
         ells_in=ells_in,
         los=los,
         wide_angle=wide_angle,

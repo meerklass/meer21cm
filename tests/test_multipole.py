@@ -660,11 +660,13 @@ def test_multipole_nnb_uses_mas_out_deconvolve_and_from_ps_overrides():
         src,
         k1dbins=new_bins,
         k1dweights=new_kw,
+        flat_sky=True,
         window_deconvolve_mas=False,
     )
     assert np.allclose(got.k1dbins, new_bins)
     assert np.allclose(got.k1dweights, new_kw)
     assert got.interlace_shift == pytest.approx(0.5)
+    assert got.flat_sky is True
     assert got.window_deconvolve_mas is False
 
 
@@ -720,3 +722,189 @@ def test_multipole_mas_runtime_warnings(caplog):
         mps_lc._mesh_operator_kwargs()
     assert "grid_scheme='nnb'" in caplog.text
     assert "Coarse unbeamed PS grid" in caplog.text
+
+
+def test_multipole_dual_field_and_grid_weights():
+    """weights_field_i * weights_grid_i drives both mesh and smooth windows & FKP copy."""
+    box_ndim = (10, 10, 10)
+    box_len = (200.0, 200.0, 200.0)
+    rng = np.random.default_rng(19)
+    w_field = 0.3 + 0.7 * _cic_blob(box_ndim)
+    w_grid = rng.uniform(0.4, 1.6, size=box_ndim)
+    w_tot = w_field * w_grid
+    delta = rng.normal(size=box_ndim)
+
+    # Dual-weight MPS (field_1 carries w_field, weights_grid_1 carries w_grid)
+    mps_dual = MultipolePowerSpectrum(
+        field_1=delta * w_field,
+        box_len=box_len,
+        weights_field_1=w_field,
+        weights_grid_1=w_grid,
+        los="endpoint",
+        los_observer=_FAR_OBS,
+        kaiser_rsd=True,
+        window="mesh",
+        window_ells=(0, 2, 4),
+        n_k_in=10,
+    )
+    mps_dual = _configure_bins(mps_dual, k_hi=0.14)
+
+    # Equivalent single-weight MPS (weights_field_1=None, weights_grid_1=w_tot)
+    mps_tot = MultipolePowerSpectrum(
+        field_1=delta,
+        box_len=box_len,
+        weights_field_1=None,
+        weights_grid_1=w_tot,
+        los="endpoint",
+        los_observer=_FAR_OBS,
+        kaiser_rsd=True,
+        window="mesh",
+        window_ells=(0, 2, 4),
+        n_k_in=10,
+    )
+    mps_tot = _configure_bins(mps_tot, k_hi=0.14)
+
+    assert np.allclose(mps_dual._renorm_weights(1), w_tot)
+    assert np.allclose(mps_dual._selection_weights(1), w_tot)
+    assert np.isclose(mps_dual.renorm_ps_1, mps_tot.renorm_ps_1, rtol=1e-12)
+
+    mat_dual = mps_dual.run_window_matrix()
+    mat_tot = mps_tot.run_window_matrix()
+    np.testing.assert_allclose(mat_dual.matrix, mat_tot.matrix, rtol=1e-12, atol=1e-12)
+
+    # Smooth window helper must not double-multiply weights_field_1
+    swe_dual = mps_dual._make_smooth_window_estimator()
+    swe_tot = mps_tot._make_smooth_window_estimator()
+    np.testing.assert_allclose(swe_dual.weights_hi, w_tot, rtol=1e-12)
+    np.testing.assert_allclose(swe_dual.weights_hi, swe_tot.weights_hi, rtol=1e-12)
+
+    # Estimator data multipoles also agree identically between dual and combined weights
+    d_dual = mps_dual.data_multipoles
+    d_tot = mps_tot.data_multipoles
+    for ell in (0, 2, 4):
+        np.testing.assert_allclose(
+            d_dual.P_ell[ell], d_tot.P_ell[ell], rtol=1e-11, atol=1e-11
+        )
+
+    # from_power_spectrum preserves FKP random fields and allows weights_field/grid overrides
+    mps_dual.field_2_D = np.abs(rng.normal(size=box_ndim)) + 1.0
+    mps_dual.field_2_R = np.abs(rng.normal(size=box_ndim)) + 2.0
+    mps_dual.field_2_alpha = 0.25
+    mps_dual.field_2_has_random = True
+    mps_dual.weights_field_2 = 0.25 * mps_dual.field_2_R
+    mps_dual.weights_grid_2 = w_grid
+
+    copied = MultipolePowerSpectrum.from_power_spectrum(
+        mps_dual, window_which="cross", weights_grid_1=2.0 * w_grid
+    )
+    assert copied.window_which == "cross"
+    assert copied.field_2_has_random is True
+    np.testing.assert_allclose(
+        copied.field_2, mps_dual.field_2_D - 0.25 * mps_dual.field_2_R, rtol=1e-12
+    )
+    np.testing.assert_allclose(copied.weights_field_1, w_field)
+    np.testing.assert_allclose(copied.weights_1, 2.0 * w_grid)
+    np.testing.assert_allclose(
+        copied._renorm_weights(2), 0.25 * mps_dual.field_2_R * w_grid
+    )
+
+
+def test_multipole_window_which_auto2_and_cross():
+    """window_which supports auto_2 and cross (including asymmetric W1 != W2 and MAS-out)."""
+    from meer21cm.grid import fourier_window_for_assignment
+    from meer21cm.window import build_mesh_window_matrix
+
+    box_ndim = (10, 10, 10)
+    box_len = (220.0, 220.0, 220.0)
+    rng = np.random.default_rng(29)
+    # Asymmetric footprints: tracer 1 centered, tracer 2 shifted along +x/+z
+    g = [np.linspace(-1.0, 1.0, n) for n in box_ndim]
+    X, Y, Z = np.meshgrid(*g, indexing="ij")
+    w_f1 = np.exp(-1.5 * (X**2 + Y**2 + Z**2))
+    w_g1 = 0.7 + 0.3 * (X + 1.0)
+    w_f2 = np.exp(-1.8 * ((X - 0.35) ** 2 + (Y + 0.15) ** 2 + (Z - 0.25) ** 2))
+    w_g2 = 0.5 + 0.5 * (1.0 - Z**2)
+    w_tot_1 = w_f1 * w_g1
+    w_tot_2 = w_f2 * w_g2
+
+    pix = rng.uniform(20.0, 200.0, size=(36, 3))
+    f1 = rng.normal(size=box_ndim)
+    f2 = rng.normal(size=box_ndim)
+
+    for which in ("auto_2", "cross"):
+        for los in ("endpoint", "firstpoint"):
+            mps = MultipolePowerSpectrum(
+                field_1=f1,
+                field_2=f2,
+                box_len=box_len,
+                weights_field_1=w_f1,
+                weights_grid_1=w_g1,
+                weights_field_2=w_f2,
+                weights_grid_2=w_g2,
+                tracer_bias_1=1.5,
+                tracer_bias_2=2.1,
+                los=los,
+                los_observer=np.array([0.0, 0.0, 600.0]),
+                kaiser_rsd=True,
+                window="mesh",
+                window_which=which,
+                window_ells=(0, 1, 2, 4),
+                window_ells_in=(0, 2, 4),
+                grid_scheme="cic",
+                window_deconvolve_mas=True,
+                n_k_in=10,
+            )
+            mps._pix_coor_in_cartesian = pix
+            mps.box_origin = np.zeros(3, dtype=float)
+            mps = _configure_bins(mps, k_hi=0.12)
+
+            # Tracer 2 auto disables map sampling and dish beam
+            if which == "auto_2":
+                assert mps._window_mode_scale() is None
+                mps.sigma_beam_ch = np.full(4, 0.01)
+                assert mps._use_beam() is False
+                mps.sigma_beam_ch = None
+
+            mat = mps.run_window_matrix()
+            w_mas = fourier_window_for_assignment(box_ndim, "cic")
+            ref = build_mesh_window_matrix(
+                mps,
+                mat.k_in,
+                weights=w_tot_2 if which == "auto_2" else w_tot_1,
+                weights_2=None if which == "auto_2" else w_tot_2,
+                renorm_weights=w_tot_2 if which == "auto_2" else w_tot_1,
+                renorm_weights_2=None if which == "auto_2" else w_tot_2,
+                ells=(0, 1, 2, 4),
+                ells_in=(0, 2, 4),
+                los=los,
+                out_mode_scale=w_mas**2,
+                deconvolve_mas=True,
+                w_mas=w_mas,
+            )
+            np.testing.assert_allclose(mat.matrix, ref.matrix, rtol=1e-12, atol=1e-12)
+            # Model multipoles evaluate with matching tracer combination
+            mod = mps.model_multipoles
+            assert mod is not None
+            p_th = mps.get_theory_multipoles_kmu(mat.k_in, ells=(0, 2, 4), which=which)[
+                "P_ell"
+            ]
+            expected = ref.apply(p_th)
+            for ell in (0, 1, 2, 4):
+                np.testing.assert_allclose(
+                    mod["P_ell"][ell], expected[ell], rtol=1e-12, atol=1e-12
+                )
+            # Data multipoles match measure_multipoles(which=which)
+            d_prop = mps.data_multipoles
+            d_dir = mps.measure_multipoles(
+                which=which,
+                k1dbins=mps.k1dbins,
+                ells=(0, 1, 2, 4),
+                k1dweights=mps.k1dweights,
+            )
+            for ell in (0, 1, 2, 4):
+                np.testing.assert_allclose(
+                    d_prop.P_ell[ell], d_dir.P_ell[ell], rtol=1e-12
+                )
+
+    with pytest.raises(ValueError, match="window_which"):
+        MultipolePowerSpectrum(field_1=f1, box_len=box_len, window_which="invalid")

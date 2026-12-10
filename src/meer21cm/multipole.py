@@ -1037,6 +1037,7 @@ class MultipolePowerSpectrum(
         los="endpoint",
         los_observer=None,
         window="mesh",
+        window_which="auto_1",
         window_ells=(0, 2, 4),
         window_ells_in=None,
         beam_at_theory_mode=True,
@@ -1142,6 +1143,10 @@ class MultipolePowerSpectrum(
         self._window_kind = str(window).lower()
         if self._window_kind not in ("mesh", "smooth"):
             raise ValueError("window must be 'mesh' or 'smooth'")
+        which_s = str(window_which).lower()
+        if which_s not in ("auto_1", "auto_2", "cross"):
+            raise ValueError("window_which must be 'auto_1', 'auto_2', or 'cross'")
+        self._window_which = which_s
         self._beam_at_theory_mode = bool(beam_at_theory_mode)
         self._beam_n_mu = int(beam_n_mu)
         self._beam_n_phi = int(beam_n_phi)
@@ -1263,6 +1268,22 @@ class MultipolePowerSpectrum(
             self.clean_cache(self.window_dep_attr)
 
     @property
+    def window_which(self) -> str:
+        """Tracer combination for the window and multipole model: ``'auto_1'``, ``'auto_2'``, or ``'cross'``."""
+        return self._window_which
+
+    @window_which.setter
+    def window_which(self, value: str) -> None:
+        which_s = str(value).lower()
+        if which_s not in ("auto_1", "auto_2", "cross"):
+            raise ValueError("window_which must be 'auto_1', 'auto_2', or 'cross'")
+        self._window_which = which_s
+        self._data_multipoles = None
+        self._model_multipoles = None
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
     def window_deconvolve_mas(self) -> bool:
         """If True, deconvolve :math:`W_{\\mathrm{MAS}}` from ``weights_1`` on unbeamed lightcones."""
         return self._window_deconvolve_mas
@@ -1274,12 +1295,12 @@ class MultipolePowerSpectrum(
             self.clean_cache(self.window_dep_attr)
 
     @property
-    @tagging("box", "field_1")
+    @tagging("box", "field_1", "field_2")
     def data_multipoles(self) -> MultipoleMeasurement:
-        """Yamamoto (or global) data multipoles; built on first access."""
+        """Yamamoto (or global) data multipoles for :attr:`window_which`; built on first access."""
         if self._data_multipoles is None:
             self._data_multipoles = self.measure_multipoles(
-                which="auto_1",
+                which=self.window_which,
                 k1dbins=self.k1dbins,
                 ells=self.window_ells,
                 k1dweights=self.k1dweights,
@@ -1332,7 +1353,7 @@ class MultipolePowerSpectrum(
             return None
         if self._model_multipoles is None:
             self._model_multipoles = self.get_model_multipoles(
-                which="auto_1",
+                which=self.window_which,
                 nmu=self.theory_nmu,
                 apply_window=True,
             )
@@ -1370,21 +1391,47 @@ class MultipolePowerSpectrum(
             return propose_mesh_k_in(self, n=self.n_k_in)
         return propose_k_in(self.k1dbins, n=self.n_k_in)
 
-    def _renorm_weights(self) -> NDArray[np.floating]:
-        """Estimator weights used for :math:`R = \\sum w^2`."""
-        w = getattr(self, "weights_1", None)
-        if w is None:
-            w = getattr(self, "weights_grid_1", None)
-        if w is None:
-            return np.ones(self.box_ndim, dtype=float)
-        return np.asarray(w, dtype=float)
+    def _effective_weights_for_tracer(self, tracer: int = 1) -> NDArray[np.floating]:
+        """Effective total real-space window ``weights_field_i * weights_grid_i``.
 
-    def _selection_weights(self) -> NDArray[np.floating]:
-        """Real-space selection for an untapered mesh window."""
-        w = getattr(self, "weights_field_1", None)
-        if w is None:
-            w = self._renorm_weights()
-        return np.asarray(w, dtype=float)
+        Matches :attr:`~meer21cm.estimator.FieldPowerSpectrum.renorm_ps_1` /
+        ``renorm_ps_2`` / ``renorm_ps_cross`` and
+        :meth:`~meer21cm.model.ModelPowerSpectrum.get_model_power_cross`.
+        """
+        if tracer not in (1, 2):
+            raise ValueError("tracer must be 1 or 2")
+        w_grid = getattr(self, f"weights_{tracer}", None)
+        if w_grid is None:
+            w_grid = getattr(self, f"weights_grid_{tracer}", None)
+        w_field = getattr(self, f"weights_field_{tracer}", None)
+        if w_grid is None and w_field is None:
+            return np.ones(self.box_ndim, dtype=float)
+        if w_field is None:
+            return np.asarray(w_grid, dtype=float)
+        if w_grid is None:
+            return np.asarray(w_field, dtype=float)
+        return np.asarray(w_field, dtype=float) * np.asarray(w_grid, dtype=float)
+
+    def _renorm_weights(self, tracer: int = 1) -> NDArray[np.floating]:
+        """Estimator total weights ``weights_field_i * weights_grid_i`` used for :math:`R`."""
+        return self._effective_weights_for_tracer(tracer)
+
+    def _selection_weights(self, tracer: int = 1) -> NDArray[np.floating]:
+        """Total real-space selection ``weights_field_i * weights_grid_i`` for a mesh window."""
+        return self._effective_weights_for_tracer(tracer)
+
+    def _window_weight_pair(
+        self, which: str | None = None
+    ) -> tuple[NDArray[np.floating], NDArray[np.floating] | None]:
+        """Return ``(weights_1, weights_2_or_None)`` for the requested ``which``."""
+        which_s = self.window_which if which is None else str(which).lower()
+        if which_s == "auto_1":
+            return self._renorm_weights(1), None
+        if which_s == "auto_2":
+            return self._renorm_weights(2), None
+        if which_s == "cross":
+            return self._renorm_weights(1), self._renorm_weights(2)
+        raise ValueError("which must be 'auto_1', 'auto_2', or 'cross'")
 
     def _taper_cube(self, shape) -> NDArray[np.floating] | None:
         """Product taper over :attr:`window_taper_axes`, or ``None``."""
@@ -1393,15 +1440,29 @@ class MultipolePowerSpectrum(
             return None
         return bh_taper_cube(shape, axes, taper_func=self.taper_func)
 
-    def _window_mode_scale(self) -> NDArray[np.floating] | None:
-        """Map-sampling :math:`|S(k)|^2` on the rFFT grid, if available."""
+    def _window_mode_scale(
+        self, which: str | None = None
+    ) -> NDArray[np.floating] | None:
+        """Map-sampling transfer on the rFFT grid for ``which``, if available.
+
+        Tracer 1 (HI sky map) carries one power of :math:`S_{\\mathrm{map}}(k)`;
+        tracer 2 (galaxy catalogue) has no map pixel/channel sampling. Thus
+        ``auto_1`` uses :math:`|S|^2`, ``cross`` uses :math:`|S|`, and
+        ``auto_2`` uses ``None``.
+        """
+        which_s = self.window_which if which is None else str(which).lower()
+        if which_s == "auto_2":
+            return None
         if not getattr(self, "has_resol", False):
             return None
         try:
-            return map_sampling_mode_scale(self, z_resolved=True)
+            samp = map_sampling_mode_scale(self, z_resolved=True)
         except Exception:
             logger.debug("map_sampling_mode_scale unavailable; mode_scale=None")
             return None
+        if which_s == "cross":
+            return np.sqrt(np.clip(np.asarray(samp, dtype=float), 0.0, None))
+        return samp
 
     def _use_inner_mode_taper(self) -> bool:
         """Post-deposit taper is inner-mode, not MAS-out × (T×NGP)."""
@@ -1466,6 +1527,8 @@ class MultipolePowerSpectrum(
 
     def _use_beam(self) -> bool:
         """True when a theory-mode dish beam is attached to the mesh window."""
+        if self.window_which == "auto_2":
+            return False
         return (
             bool(self._beam_at_theory_mode)
             and getattr(self, "sigma_beam_ch", None) is not None
@@ -1473,15 +1536,23 @@ class MultipolePowerSpectrum(
 
     def _mesh_operator_kwargs(self) -> dict:
         """Kernel kwargs for :func:`build_mesh_window_matrix` (mesh only)."""
+        which = self.window_which
         k_in = self._resolve_k_in()
         ells = self.window_ells
         ells_in = self.window_ells_in
-        mode_scale = self._window_mode_scale()
-        if getattr(self, "mean_center_1", False):
+        mode_scale = self._window_mode_scale(which=which)
+        w_ren_1, w_ren_2 = self._window_weight_pair(which=which)
+        mc_flags = []
+        if which in ("auto_1", "cross") and getattr(self, "mean_center_1", False):
+            mc_flags.append("mean_center_1=True")
+        if which in ("auto_2", "cross") and getattr(self, "mean_center_2", False):
+            mc_flags.append("mean_center_2=True")
+        if mc_flags:
             logger.warning(
-                "mean_center_1=True subtracts the weighted field mean in real space "
+                "%s subtracts the weighted field mean in real space "
                 "(integral constraint), which is not modeled by the mesh window matrix "
-                "and can suppress the lowest-k bins on small volumes."
+                "and can suppress the lowest-k bins on small volumes.",
+                " and ".join(mc_flags),
             )
         common = dict(
             ells_in=ells_in,
@@ -1509,7 +1580,7 @@ class MultipolePowerSpectrum(
             kw = tapered_theory_beam_kernels(
                 self,
                 k_in,
-                renorm_weights=self._inner_mode_taper_weights(),
+                renorm_weights=w_ren_1,
                 mas="cic",
                 taper_axes=self._window_taper_axes,
                 ells=ells,
@@ -1522,17 +1593,20 @@ class MultipolePowerSpectrum(
             kw.update(common)
             return kw
         if self._use_inner_mode_taper():
-            weights = self._inner_mode_taper_weights()
             return dict(
-                weights=weights,
+                weights=w_ren_1,
+                weights_2=w_ren_2,
                 ells=ells,
                 mode_scale=self._inner_mode_scale(),
-                renorm_weights=weights,
+                renorm_weights=w_ren_1,
+                renorm_weights_2=w_ren_2,
                 **common,
             )
         if self._use_mas_out():
             use_beam_th = self._use_beam()
-            use_beam_out = self._beam_at_output_mode and not use_beam_th
+            use_beam_out = (
+                self._beam_at_output_mode and not use_beam_th and which != "auto_2"
+            )
             scheme_l = str(self.grid_scheme).lower()
             if scheme_l == "nnb":
                 logger.warning(
@@ -1561,7 +1635,8 @@ class MultipolePowerSpectrum(
             kw = _mas_out_kernel_kwargs(
                 self,
                 k_in,
-                renorm_weights=self._renorm_weights(),
+                renorm_weights=w_ren_1,
+                renorm_weights_2=w_ren_2,
                 ells=ells,
                 mode_scale=mode_scale,
                 particle_mass=particle_mass,
@@ -1577,12 +1652,13 @@ class MultipolePowerSpectrum(
             )
             kw.update(common)
             return kw
-        weights = self._selection_weights()
         return dict(
-            weights=weights,
+            weights=w_ren_1,
+            weights_2=w_ren_2,
             ells=ells,
             mode_scale=mode_scale,
-            renorm_weights=self._renorm_weights(),
+            renorm_weights=w_ren_1,
+            renorm_weights_2=w_ren_2,
             **common,
         )
 
@@ -1601,9 +1677,7 @@ class MultipolePowerSpectrum(
         k1dbins_window = propose_k1dbins_window(
             k1dbins_out, k_min=k_fund, n=int(n_window_bins)
         )
-        w_field = getattr(self, "weights_field_1", None)
-        w_ren = self._renorm_weights()
-        w_hi = w_ren if w_field is None else np.asarray(w_field, dtype=float) * w_ren
+        w_hi = self._effective_weights_for_tracer(1)
         return SmoothWindowEstimator.from_power_spectrum(
             self,
             ells=self.window_ells,
@@ -1652,9 +1726,9 @@ class MultipolePowerSpectrum(
         """``(theory_ells, theory_kmu)`` for :meth:`run_model_power_3d`."""
         k_in = self._resolve_k_in()
         ells_in = self.window_ells_in
-        p_in = self.get_theory_multipoles_kmu(k_in, ells=ells_in, nmu=self.theory_nmu)[
-            "P_ell"
-        ]
+        p_in = self.get_theory_multipoles_kmu(
+            k_in, ells=ells_in, nmu=self.theory_nmu, which=self.window_which
+        )["P_ell"]
         theory_ells = {
             int(ellp): np.asarray(p_in[ellp], dtype=float) for ellp in ells_in
         }
@@ -1948,6 +2022,12 @@ class MultipolePowerSpectrum(
         -------
         mps : MultipolePowerSpectrum
         """
+        weights_field_1 = kwargs.pop(
+            "weights_field_1", getattr(ps, "weights_field_1", None)
+        )
+        weights_field_2 = kwargs.pop(
+            "weights_field_2", getattr(ps, "weights_field_2", None)
+        )
         weights_grid_1 = kwargs.pop(
             "weights_grid_1",
             getattr(ps, "weights_grid_1", getattr(ps, "weights_1", None)),
@@ -2011,14 +2091,14 @@ class MultipolePowerSpectrum(
         obj = cls(
             field_1=ps.field_1,
             box_len=ps.box_len,
-            weights_field_1=getattr(ps, "weights_field_1", None),
+            weights_field_1=weights_field_1,
             weights_grid_1=weights_grid_1,
             mean_center_1=kwargs.pop(
                 "mean_center_1", getattr(ps, "mean_center_1", False)
             ),
             unitless_1=kwargs.pop("unitless_1", getattr(ps, "unitless_1", False)),
             field_2=getattr(ps, "field_2", None),
-            weights_field_2=getattr(ps, "weights_field_2", None),
+            weights_field_2=weights_field_2,
             weights_grid_2=weights_grid_2,
             mean_center_2=kwargs.pop(
                 "mean_center_2", getattr(ps, "mean_center_2", False)
@@ -2061,7 +2141,6 @@ class MultipolePowerSpectrum(
             "_box_origin",
             "_box_voxel_redshift",
             "_rot_mat_sky_to_box",
-            "_flat_sky",
             "_W_HI",
             "_w_HI",
         ):
@@ -2072,9 +2151,22 @@ class MultipolePowerSpectrum(
             obj.has_resol = True
         if k1dweights_val is not None:
             obj.k1dweights = k1dweights_val
-        w1 = getattr(ps, "weights_1", None)
-        if w1 is not None:
-            obj.weights_1 = w1
+        if weights_grid_1 is not None:
+            obj.weights_1 = weights_grid_1
+        if weights_grid_2 is not None:
+            obj.weights_2 = weights_grid_2
+        for attr in ("field_mean_1", "field_mean_2"):
+            val = getattr(ps, attr, None)
+            if val is not None:
+                setattr(obj, attr, val)
+        for idx in (1, 2):
+            if getattr(ps, f"field_{idx}_has_random", False):
+                setattr(obj, f"field_{idx}_D", getattr(ps, f"field_{idx}_D", None))
+                setattr(obj, f"field_{idx}_R", getattr(ps, f"field_{idx}_R", None))
+                setattr(
+                    obj, f"field_{idx}_alpha", getattr(ps, f"field_{idx}_alpha", 0.0)
+                )
+                setattr(obj, f"field_{idx}_has_random", True)
         return obj
 
 

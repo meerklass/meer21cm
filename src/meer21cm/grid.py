@@ -1786,6 +1786,7 @@ class LightconeGriddingMixin:
                 self.box_len,
                 self.box_ndim,
                 grid_scheme=self.grid_scheme,
+                particle_mass=mass,
                 compensate=False,  # compensate should be at model level
                 average=False,
                 shift=self.interlace_shift,
