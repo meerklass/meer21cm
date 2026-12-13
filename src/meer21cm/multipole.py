@@ -1903,10 +1903,11 @@ class MultipolePowerSpectrum(
             and getattr(self, "sigma_beam_ch", None) is not None
         )
 
-    def _mesh_operator_kwargs(self) -> dict:
+    def _mesh_operator_kwargs(self, k_in: ArrayLike | None = None) -> dict:
         """Kernel kwargs for :func:`build_mesh_window_matrix` (mesh only)."""
         which = self.window_which
-        k_in = self._resolve_k_in()
+        if k_in is None:
+            k_in = self._resolve_k_in()
         ells = self.window_ells
         ells_in = self.window_ells_in
         mode_scale = self._window_mode_scale(which=which)
@@ -2105,12 +2106,13 @@ class MultipolePowerSpectrum(
             if ms is not None:
                 build_kw["mode_scale"] = ms
             return swe.build_window_matrix(k_in, **build_kw)
-        kw = self._mesh_operator_kwargs()
+        kw = self._mesh_operator_kwargs(k_in=k_in)
         return build_mesh_window_matrix(self, k_in, columns=columns, **kw)
 
-    def _theory_for_cubes(self):
+    def _theory_for_cubes(self, k_in: ArrayLike | None = None):
         """``(theory_ells, theory_kmu)`` for :meth:`run_model_power_3d`."""
-        k_in = self._resolve_k_in()
+        if k_in is None:
+            k_in = self._resolve_k_in()
         ells_in = self.window_ells_in
         p_in = self.get_theory_multipoles_kmu(
             k_in, ells=ells_in, nmu=self.theory_nmu, which=self.window_which
@@ -2128,8 +2130,8 @@ class MultipolePowerSpectrum(
                 "smooth windows use model_multipoles = W @ P_ell"
             )
         k_in = self._resolve_k_in()
-        kw = self._mesh_operator_kwargs()
-        theory_ells, theory_kmu = self._theory_for_cubes()
+        kw = self._mesh_operator_kwargs(k_in=k_in)
+        theory_ells, theory_kmu = self._theory_for_cubes(k_in=k_in)
         return accumulate_mesh_window_cubes(
             self,
             k_in,
@@ -2222,13 +2224,15 @@ class MultipolePowerSpectrum(
             logger.warning(_MODEL_CUBES_STALE)
         return np.asarray(self._model_power_3d[int(ell)], dtype=float)
 
-    def _list_mesh_columns(self):
+    def _list_mesh_columns(self, k_in: ArrayLike | None = None, kw: dict | None = None):
         """Column indices (or ``(group, j)`` pairs) for a parallel mesh fill."""
-        k_in = self._resolve_k_in()
+        if k_in is None:
+            k_in = self._resolve_k_in()
         n_in = int(np.asarray(k_in).size)
         if self.window_kind != "mesh":
             return list(range(n_in))
-        kw = self._mesh_operator_kwargs()
+        if kw is None:
+            kw = self._mesh_operator_kwargs(k_in=k_in)
         in_bin = kw.get("in_bin_weights")
         if in_bin is None:
             return list(range(n_in))
@@ -2247,8 +2251,13 @@ class MultipolePowerSpectrum(
             column_empty=kw.get("column_empty"),
         )
 
-    def _chunk_mesh_columns(self, n_chunks: int | None):
-        cols = self._list_mesh_columns()
+    def _chunk_mesh_columns(
+        self,
+        n_chunks: int | None,
+        k_in: ArrayLike | None = None,
+        kw: dict | None = None,
+    ):
+        cols = self._list_mesh_columns(k_in=k_in, kw=kw)
         n = max(1, int(n_chunks) if n_chunks is not None else len(cols) or 1)
         n = min(n, max(1, len(cols)))
         chunks: list[list] = []
@@ -2288,11 +2297,12 @@ class MultipolePowerSpectrum(
             swe = self._make_smooth_window_estimator()
             return swe.get_arg_list_for_seeds([0])
 
-        chunks = self._chunk_mesh_columns(n_chunks)
-        kw = self._mesh_operator_kwargs()
+        k_in = self._resolve_k_in()
+        kw = self._mesh_operator_kwargs(k_in=k_in)
+        chunks = self._chunk_mesh_columns(n_chunks, k_in=k_in, kw=kw)
         if kw.get("in_bin_weights") is not None:
             return [({"use_worker_object": True, "kind": "mesh"}, ch) for ch in chunks]
-        build_kwargs = dict(ps=self, k_in=self._resolve_k_in(), **kw)
+        build_kwargs = dict(ps=self, k_in=k_in, **kw)
         return [({"kind": "mesh", "build_kwargs": build_kwargs}, ch) for ch in chunks]
 
     def accumulate_window_columns(
@@ -2353,14 +2363,15 @@ class MultipolePowerSpectrum(
                 "3D model cubes are the mesh-window bake; "
                 "smooth windows use W @ P_ell"
             )
-        chunks = self._chunk_mesh_columns(n_chunks)
-        kw = self._mesh_operator_kwargs()
+        k_in = self._resolve_k_in()
+        kw = self._mesh_operator_kwargs(k_in=k_in)
+        chunks = self._chunk_mesh_columns(n_chunks, k_in=k_in, kw=kw)
         if kw.get("in_bin_weights") is not None:
             return [({"use_worker_object": True, "kind": "cubes"}, ch) for ch in chunks]
-        theory_ells, theory_kmu = self._theory_for_cubes()
+        theory_ells, theory_kmu = self._theory_for_cubes(k_in=k_in)
         build_kwargs = dict(
             ps=self,
-            k_in=self._resolve_k_in(),
+            k_in=k_in,
             theory_ells=theory_ells,
             theory_kmu=theory_kmu,
             **kw,

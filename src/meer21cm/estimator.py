@@ -220,6 +220,9 @@ class FieldPowerSpectrum(Specification):
             tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]]
             | None
         ) = None
+        self._cached_khat_key: tuple | None = None
+        self._k_mode_cache: NDArray[np.floating] | None = None
+        self._k_mode_cache_key: tuple | None = None
         self._field_1_has_random = False
         self._field_2_has_random = False
         self._field_1_D = None
@@ -384,6 +387,8 @@ class FieldPowerSpectrum(Specification):
         self._invalidate_los_xhat()
         if hasattr(self, "_cached_khat"):
             self._cached_khat = None
+        if hasattr(self, "_k_mode_cache"):
+            self._k_mode_cache = None
         if "box_dep_attr" in dir(self):
             logger.debug(
                 f"cleaning cache of {self.box_dep_attr} due to resetting box_len"
@@ -411,6 +416,8 @@ class FieldPowerSpectrum(Specification):
         self._invalidate_los_xhat()
         if hasattr(self, "_cached_khat"):
             self._cached_khat = None
+        if hasattr(self, "_k_mode_cache"):
+            self._k_mode_cache = None
         if "box_dep_attr" in dir(self):
             logger.debug(
                 f"cleaning cache of {self.box_dep_attr} due to resetting box_ndim"
@@ -501,10 +508,24 @@ class FieldPowerSpectrum(Specification):
         self._validate_los(self.los)
         return self.k_vec[-1]
 
+    def _box_geom_key(self) -> tuple:
+        """Hashable key of current ``(box_ndim, box_len)`` for safe caching."""
+        return (
+            tuple(np.asarray(self.box_ndim, dtype=int).tolist()),
+            tuple(np.asarray(self.box_len, dtype=float).tolist()),
+        )
+
     @property
     def k_mode(self) -> NDArray[np.floating]:
         """The **fiducial** (observed) mode of the 3D k-vector."""
-        return get_vec_mode(self.k_vec)
+        key = self._box_geom_key()
+        if (
+            getattr(self, "_k_mode_cache", None) is None
+            or getattr(self, "_k_mode_cache_key", None) != key
+        ):
+            self._k_mode_cache = get_vec_mode(self.k_vec)
+            self._k_mode_cache_key = key
+        return self._k_mode_cache
 
     @property
     def mu_mode(self) -> NDArray[np.floating]:
@@ -1127,8 +1148,10 @@ class FieldPowerSpectrum(Specification):
         self,
     ) -> tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]]:
         """Cached :math:`\\hat k` on the rFFT lattice."""
-        if self._cached_khat is None:
+        key = self._box_geom_key()
+        if self._cached_khat is None or getattr(self, "_cached_khat_key", None) != key:
             self._cached_khat = unit_khat_from_k_vec(self.k_vec)
+            self._cached_khat_key = key
         return self._cached_khat
 
     def _isotropic_power3d(self, which: MultipoleWhich | str) -> NDArray[np.floating]:
@@ -1219,7 +1242,11 @@ class FieldPowerSpectrum(Specification):
         return i_ylm, i_f0
 
     def _yamamoto_multipole_power_3d(
-        self, ell: int, which: MultipoleWhich | str
+        self,
+        ell: int,
+        which: MultipoleWhich | str,
+        *,
+        _precomp: tuple | None = None,
     ) -> NDArray[np.floating]:
         r"""
         3D Yamamoto multipole cube :math:`P_\ell(\mathbf{k})`.
@@ -1236,29 +1263,41 @@ class FieldPowerSpectrum(Specification):
         Endpoint applies Ylm to the second tracer (pypower swap).
         """
         ell = int(ell)
-        i_ylm, i_f0 = self._yamamoto_tracers(which)
-        f0 = self._fourier_field_tracer(i_f0)
-        box_volume = float(np.prod(np.asarray(self.box_len, dtype=float)))
-        renorm = self._renorm_for_which(which)
+        if _precomp is None:
+            i_ylm, i_f0 = self._yamamoto_tracers(which)
+            f0 = self._fourier_field_tracer(i_f0)
+            f0_conj = np.conj(f0)
+            box_volume = float(np.prod(np.asarray(self.box_len, dtype=float)))
+            renorm = self._renorm_for_which(which)
+            delta_w = None
+            xhat = None
+            khat = None
+        else:
+            i_ylm, i_f0, f0_conj, box_volume, renorm, delta_w, xhat, khat = _precomp
         if ell == 0:
             f_ylm = self._fourier_field_tracer(i_ylm)
-            return np.real(f_ylm * np.conj(f0)) * box_volume * renorm
+            return np.real(f_ylm * f0_conj) * (box_volume * renorm)
 
-        xhat = self.los_xhat
-        khat = self._khat()
-        delta_w = self._weighted_real_field(i_ylm)
-        a_ell = np.zeros(f0.shape, dtype=np.result_type(f0.dtype, np.complex128))
+        if xhat is None:
+            xhat = self.los_xhat
+        if khat is None:
+            khat = self._khat()
+        if delta_w is None:
+            delta_w = self._weighted_real_field(i_ylm)
+        a_ell = np.zeros(
+            f0_conj.shape, dtype=np.result_type(f0_conj.dtype, np.complex128)
+        )
         for m in range(-ell, ell + 1):
             ylm = get_real_Ylm(ell, m)
             f_lm = np.fft.rfftn(delta_w * ylm(*xhat), norm="forward")
             yk = np.array(
-                np.broadcast_to(np.asarray(ylm(*khat), dtype=float), f0.shape),
+                np.broadcast_to(np.asarray(ylm(*khat), dtype=float), f0_conj.shape),
                 dtype=float,
                 copy=True,
             )
             yk[0, 0, 0] = 0.0
-            a_ell = a_ell + yk * f_lm
-        prod = a_ell * np.conj(f0)
+            a_ell += yk * f_lm
+        prod = a_ell * f0_conj
         # Odd multipoles are hermitian-antisymmetric → imaginary 3D cube.
         part = np.imag(prod) if (ell % 2) else np.real(prod)
         # pypower endpoint: swap tracers then conj the (complex) power, which
@@ -1266,7 +1305,7 @@ class FieldPowerSpectrum(Specification):
         # sign flip is what makes firstpoint odd = -endpoint odd.
         if self.los == "endpoint" and (ell % 2):
             part = -part
-        return (4.0 * np.pi) * part * box_volume * renorm
+        return part * ((4.0 * np.pi) * box_volume * renorm)
 
     def multipole_power_3d(
         self,
@@ -1364,23 +1403,24 @@ class FieldPowerSpectrum(Specification):
                 )
 
         n_bins = k1dbins_np.size - 1
-        bin_index = np.full(k_mode.shape, -1, dtype=np.intp)
         k_flat = k_mode.ravel()
-        idx_flat = np.full(k_flat.shape, -1, dtype=np.intp)
-        for i in range(n_bins):
-            mask = (k_flat >= k1dbins_np[i]) & (k_flat < k1dbins_np[i + 1])
-            idx_flat[mask] = i
+        w_flat = weights.ravel()
+        idx_raw = np.searchsorted(k1dbins_np, k_flat, side="right") - 1
+        valid = (idx_raw >= 0) & (idx_raw < n_bins)
+        idx_flat = np.where(valid, idx_raw, -1).astype(np.intp)
         bin_index = idx_flat.reshape(k_mode.shape)
 
-        k_eff = np.full(n_bins, np.nan, dtype=float)
-        nmodes = np.zeros(n_bins, dtype=float)
-        for i in range(n_bins):
-            in_bin = bin_index == i
-            w_bin = weights * in_bin
-            w_sum = np.sum(w_bin)
-            nmodes[i] = np.sum(in_bin & (weights > 0))
-            if w_sum > 0:
-                k_eff[i] = np.sum(k_mode * w_bin) / w_sum
+        idx_v = idx_flat[valid]
+        w_v = w_flat[valid]
+        w_sum = np.bincount(idx_v, weights=w_v, minlength=n_bins).astype(float)
+        k_sum = np.bincount(
+            idx_v, weights=k_flat[valid] * w_v, minlength=n_bins
+        ).astype(float)
+        nmodes = np.bincount(idx_flat[valid & (w_flat > 0)], minlength=n_bins).astype(
+            float
+        )
+        with np.errstate(divide="ignore", invalid="ignore"):
+            k_eff = np.where(w_sum > 0, k_sum / w_sum, np.nan)
 
         return MultipoleShellMap(
             bin_index=bin_index,
@@ -1458,11 +1498,42 @@ class FieldPowerSpectrum(Specification):
         P_ell: dict[int, NDArray[np.floating]] = {}
         k_eff: NDArray[np.floating] | None = None
         nmodes: NDArray[np.floating] | None = None
-        for ell in ells_t:
-            p3d = self.multipole_power_3d(ell, which=which)
-            p1d, keff, nm = bin_3d_to_1d(p3d, k_mode, k1dbins_np, weights=k1dweights)
-            P_ell[ell] = p1d
-            k_eff, nmodes = keff, nm
+        cubes: list[NDArray[np.floating]] = []
+        if self.los in _LOCAL_LOS:
+            i_ylm, i_f0 = self._yamamoto_tracers(which)
+            f0 = self._fourier_field_tracer(i_f0)
+            f0_conj = np.conj(f0)
+            box_volume = float(np.prod(np.asarray(self.box_len, dtype=float)))
+            renorm = self._renorm_for_which(which)
+            need_high = any(e != 0 for e in ells_t)
+            delta_w = self._weighted_real_field(i_ylm) if need_high else None
+            xhat = self.los_xhat if need_high else None
+            khat = self._khat() if need_high else None
+            precomp = (i_ylm, i_f0, f0_conj, box_volume, renorm, delta_w, xhat, khat)
+            for ell in ells_t:
+                cubes.append(
+                    self._yamamoto_multipole_power_3d(ell, which, _precomp=precomp)
+                )
+        elif self.los == "global":
+            power3d = self._isotropic_power3d(which)
+            mu_mode = self.mu_mode
+            for ell in ells_t:
+                factor = np.poly1d(legendre_polynomial_with_factor(ell))(mu_mode)
+                cubes.append(power3d * factor)
+        else:
+            for ell in ells_t:
+                cubes.append(self.multipole_power_3d(ell, which=which))
+
+        if cubes:
+            p1d_all, k_eff, nmodes = bin_3d_to_1d(
+                np.stack(cubes, axis=0),
+                k_mode,
+                k1dbins_np,
+                weights=k1dweights,
+                vectorize=True,
+            )
+            for idx_e, ell in enumerate(ells_t):
+                P_ell[ell] = p1d_all[idx_e]
 
         assert k_eff is not None and nmodes is not None
         self.P_ell = P_ell

@@ -7,6 +7,7 @@ field grid (map sampling, MAS compensation) are stubbed to ``1.0`` here and
 overridden on :class:`meer21cm.power.PowerSpectrum`.
 """
 
+import functools
 import inspect
 import logging
 import warnings
@@ -22,6 +23,18 @@ from .power_ops import get_modelpk_conv, gaussian_beam_attenuation
 from .util import tagging
 
 logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=64)
+def _leggauss_multipole_weights(
+    nmu: int, ells: tuple[int, ...]
+) -> tuple[NDArray[np.floating], dict[int, NDArray[np.floating]]]:
+    """Cached Gauss–Legendre nodes and ``(2*ell+1)/2 * L_ell(mu) * w`` weights."""
+    mu_nodes, mu_w = np.polynomial.legendre.leggauss(nmu)
+    leg_w = {
+        ell: ((2 * ell + 1) / 2.0) * eval_legendre(ell, mu_nodes) * mu_w for ell in ells
+    }
+    return mu_nodes, leg_w
 
 
 class ModelPowerSpectrum(CosmologyCalculator):
@@ -772,33 +785,84 @@ class ModelPowerSpectrum(CosmologyCalculator):
         r"""
         Evaluate :meth:`power_kmu` on a broadcast ``(n_k, n_mu)`` mesh.
 
-        Temporarily retargets ``kmode`` / ``mumode`` and clears dependent
-        caches; restores them afterward.
+        Evaluates 1D ``matter_power_spectrum_fnc(k_in)`` once and applies
+        analytic Kaiser RSD and FoG factors directly without mutating
+        ``self.kmode`` / ``self.mumode`` or invalidating 3D model caches.
         """
+        which_s = str(which).lower()
+        if which_s not in ("auto_1", "auto_2", "cross"):
+            raise ValueError("which must be 'auto_1', 'auto_2', or 'cross'")
+        if which_s in ("auto_2", "cross") and self.tracer_bias_2 is None:
+            raise ValueError(
+                "tracer_bias_2 is not set, so the theoretical power spectrum for "
+                "tracer_2 (and any cross-correlation involving tracer_2) cannot be "
+                "computed. Please pass tracer_bias_2 when initialising the object "
+                "or set ``obj.tracer_bias_2`` before accessing tracer_2 model power."
+            )
         k_in_np = np.asarray(k_in, dtype=float)
         mu_np = np.asarray(mu, dtype=float)
-        k_mesh = np.broadcast_to(k_in_np[:, None], (k_in_np.size, mu_np.size)).copy()
-        mu_mesh = np.broadcast_to(mu_np[None, :], (k_in_np.size, mu_np.size)).copy()
-
-        old_kmode = self.kmode
-        old_mumode = self.mumode
-        self._auto_power_matter_model_r = None
-        self._auto_power_matter_model = None
-        self._auto_power_tracer_1_model_noobs = None
-        self._auto_power_tracer_2_model_noobs = None
-        self._cross_power_tracer_model_noobs = None
-        try:
-            self.kmode = k_mesh
-            self.mumode = mu_mesh
-            return self.power_kmu(which=which, include_mean_amp=include_mean_amp)
-        finally:
-            self._auto_power_matter_model_r = None
-            self._auto_power_matter_model = None
-            self._auto_power_tracer_1_model_noobs = None
-            self._auto_power_tracer_2_model_noobs = None
-            self._cross_power_tracer_model_noobs = None
-            self.kmode = old_kmode
-            self.mumode = old_mumode
+        pk_m_1d = np.asarray(
+            self.matter_power_spectrum_fnc(k_in_np.astype(self.real_dtype)),
+            dtype=float,
+        )
+        k_2d = k_in_np[:, None]
+        mu_2d = mu_np[None, :]
+        if which_s == "auto_1":
+            b1 = self.tracer_bias_1
+            pk_r = (b1**2) * pk_m_1d[:, None]
+            if self.kaiser_rsd:
+                power = self.cal_rsd_power(
+                    pk_r,
+                    self.f_growth_true / b1,
+                    self.sigma_v_1,
+                    self.sigma_z_1,
+                    kmode=k_2d,
+                    mumode=mu_2d,
+                )
+            else:
+                power = np.broadcast_to(pk_r, (k_in_np.size, mu_np.size)).copy()
+            if include_mean_amp:
+                power = power * (self.mean_amp_value(1) ** 2)
+        elif which_s == "auto_2":
+            b2 = self.tracer_bias_2
+            pk_r = (b2**2) * pk_m_1d[:, None]
+            if self.kaiser_rsd:
+                power = self.cal_rsd_power(
+                    pk_r,
+                    self.f_growth_true / b2,
+                    self.sigma_v_2,
+                    self.sigma_z_2,
+                    kmode=k_2d,
+                    mumode=mu_2d,
+                )
+            else:
+                power = np.broadcast_to(pk_r, (k_in_np.size, mu_np.size)).copy()
+            if include_mean_amp:
+                power = power * (self.mean_amp_value(2) ** 2)
+        else:
+            b1 = self.tracer_bias_1
+            b2 = self.tracer_bias_2
+            pk_r = (b1 * b2) * pk_m_1d[:, None]
+            if self.kaiser_rsd:
+                power = self.cal_rsd_power(
+                    pk_r,
+                    beta1=self.f_growth_true / b1,
+                    sigma_v_1=self.sigma_v_1,
+                    sigma_z_1=self.sigma_z_1,
+                    beta2=self.f_growth_true / b2,
+                    sigma_v_2=self.sigma_v_2,
+                    sigma_z_2=self.sigma_z_2,
+                    r=self.cross_coeff,
+                    kmode=k_2d,
+                    mumode=mu_2d,
+                )
+            else:
+                power = np.broadcast_to(
+                    pk_r * self.cross_coeff, (k_in_np.size, mu_np.size)
+                ).copy()
+            if include_mean_amp:
+                power = power * (self.mean_amp_value(1) * self.mean_amp_value(2))
+        return np.asarray(power, dtype=float)
 
     def _warn_if_global_los_for_continuous_multipoles(self) -> None:
         """
@@ -850,16 +914,14 @@ class ModelPowerSpectrum(CosmologyCalculator):
         self._warn_if_global_los_for_continuous_multipoles()
         ells_t = tuple(int(e) for e in ells)
         k_in_np = np.asarray(k_in, dtype=float)
-        mu_nodes, mu_w = np.polynomial.legendre.leggauss(int(nmu))
+        mu_nodes, leg_w = _leggauss_multipole_weights(int(nmu), ells_t)
         power = self.power_kmu_on_grid(
             k_in_np, mu_nodes, which=which, include_mean_amp=include_mean_amp
         )
 
-        P_ell: dict[int, NDArray[np.floating]] = {}
-        for ell in ells_t:
-            L = eval_legendre(ell, mu_nodes)
-            integ = np.sum(power * L[None, :] * mu_w[None, :], axis=1)
-            P_ell[ell] = (2 * ell + 1) / 2.0 * integ
+        P_ell: dict[int, NDArray[np.floating]] = {
+            ell: power @ leg_w[ell] for ell in ells_t
+        }
         return {"k": k_in_np, "P_ell": P_ell, "ells": ells_t, "nmu": int(nmu)}
 
     def map_sampling(self):
@@ -907,6 +969,7 @@ class ModelPowerSpectrum(CosmologyCalculator):
         sigma_z_2=None,
         r=1.0,
         mumode=None,
+        kmode=None,
     ):
         """
         Calculate the redshift space power spectrum.
@@ -935,6 +998,8 @@ class ModelPowerSpectrum(CosmologyCalculator):
             The correlation coefficient between the two tracers.
         mumode: np.ndarray, default None
             The mu values of each 3D k-mode.
+        kmode: np.ndarray, default None
+            The k values of each 3D k-mode. Defaults to ``self.kmode``.
 
         Returns
         -------
@@ -949,16 +1014,52 @@ class ModelPowerSpectrum(CosmologyCalculator):
             sigma_v_2 = sigma_v_1
         if sigma_z_2 is None:
             sigma_z_2 = sigma_z_1
-        power_in_redshift_space = (
-            power_in_real_space
-            * (r + (beta1 + beta2) * mumode**2 + beta1 * beta2 * mumode**4)
-            * self.fog_term(self.deltav_to_deltar(sigma_v_1), mumode=mumode)
-            * self.fog_term(self.deltav_to_deltar(sigma_v_2), mumode=mumode)
-            # fog is exp(-k^2 sigma^2 / 2), whereas redshift error
-            # is exp(-k^2 deltar^2)
-            * self.fog_gaussian(self.deltaz_to_deltar(sigma_z_1), mumode=mumode)
-            * self.fog_gaussian(self.deltaz_to_deltar(sigma_z_2), mumode=mumode)
+        mu2 = mumode**2
+        power_in_redshift_space = power_in_real_space * (
+            r + (beta1 + beta2) * mu2 + (beta1 * beta2) * (mu2**2)
         )
+        if sigma_v_1 or sigma_v_2:
+            if sigma_v_1 == sigma_v_2:
+                fog_v = self.fog_term(
+                    self.deltav_to_deltar(sigma_v_1), kmode=kmode, mumode=mumode
+                )
+                power_in_redshift_space = power_in_redshift_space * (fog_v**2)
+            else:
+                if sigma_v_1:
+                    power_in_redshift_space = power_in_redshift_space * self.fog_term(
+                        self.deltav_to_deltar(sigma_v_1), kmode=kmode, mumode=mumode
+                    )
+                if sigma_v_2:
+                    power_in_redshift_space = power_in_redshift_space * self.fog_term(
+                        self.deltav_to_deltar(sigma_v_2), kmode=kmode, mumode=mumode
+                    )
+        # fog is exp(-k^2 sigma^2 / 2), whereas redshift error
+        # is exp(-k^2 deltar^2)
+        if sigma_z_1 or sigma_z_2:
+            if sigma_z_1 == sigma_z_2:
+                fog_z = self.fog_gaussian(
+                    self.deltaz_to_deltar(sigma_z_1), kmode=kmode, mumode=mumode
+                )
+                power_in_redshift_space = power_in_redshift_space * (fog_z**2)
+            else:
+                if sigma_z_1:
+                    power_in_redshift_space = (
+                        power_in_redshift_space
+                        * self.fog_gaussian(
+                            self.deltaz_to_deltar(sigma_z_1),
+                            kmode=kmode,
+                            mumode=mumode,
+                        )
+                    )
+                if sigma_z_2:
+                    power_in_redshift_space = (
+                        power_in_redshift_space
+                        * self.fog_gaussian(
+                            self.deltaz_to_deltar(sigma_z_2),
+                            kmode=kmode,
+                            mumode=mumode,
+                        )
+                    )
         return power_in_redshift_space
 
     def get_model_matter_power(self):

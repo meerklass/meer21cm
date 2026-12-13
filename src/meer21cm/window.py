@@ -1320,35 +1320,31 @@ def build_discrete_shell_window_matrix(
 
     matrix = np.zeros((n_ell_out * n_out, n_ell_in * n_in), dtype=float)
 
-    for i_out, ell_out in enumerate(ells_out_t):
-        ell_out_i = int(ell_out)
-        for i_bin in range(n_out):
-            in_bin = bin_index == i_bin
-            w_bin = weights * in_bin
-            U = float(np.sum(w_bin))
-            if U <= 0 or not np.isfinite(k_out[i_bin]):
-                continue
-            k_n = k_mode[in_bin]
-            w_n = weights[in_bin]
-            # mode_scale is a theory transfer at each Cartesian mode; keep U
-            # as the estimator's bin weight sum (selection / k1dweights only).
-            t_n = 1.0 if mode_scale_arr is None else mode_scale_arr[in_bin]
-            wt = (w_n / U) * t_n
+    for i_bin in range(n_out):
+        in_bin = bin_index == i_bin
+        w_bin = weights * in_bin
+        U = float(np.sum(w_bin))
+        if U <= 0 or not np.isfinite(k_out[i_bin]):
+            continue
+        k_n = k_mode[in_bin]
+        w_n = weights[in_bin]
+        # mode_scale is a theory transfer at each Cartesian mode; keep U
+        # as the estimator's bin weight sum (selection / k1dweights only).
+        t_n = 1.0 if mode_scale_arr is None else mode_scale_arr[in_bin]
+        wt = (w_n / U) * t_n
 
-            row_index = i_out * n_out + i_bin
-            B_ell = ell_factor[ell_out_i][in_bin] * wt
-            L_on_bin = {L: L_plain[L][in_bin] for L in ells_L}
-            for i_in, ell_in in enumerate(ells_in_t):
-                acc = np.zeros(n_in, dtype=float)
-                for L in ells_L:
-                    w_rows = np.asarray(
-                        interps[(int(L), int(ell_in))](k_n), dtype=float
-                    )
-                    acc += np.sum((B_ell * L_on_bin[L])[:, None] * w_rows, axis=0)
+        B_mat = np.stack([ell_factor[int(e)][in_bin] * wt for e in ells_out_t], axis=0)
+        L_on_bin = {L: L_plain[L][in_bin] for L in ells_L}
+        for i_in, ell_in in enumerate(ells_in_t):
+            acc = np.zeros((n_ell_out, n_in), dtype=float)
+            for L in ells_L:
+                w_rows = np.asarray(interps[(int(L), int(ell_in))](k_n), dtype=float)
+                acc += (B_mat * L_on_bin[L][None, :]) @ w_rows
+            for i_out in range(n_ell_out):
                 matrix[
-                    row_index,
+                    i_out * n_out + i_bin,
                     i_in * n_in : (i_in + 1) * n_in,
-                ] = acc
+                ] = acc[i_out]
 
     return DiscreteShellWindowMatrix(
         matrix=matrix,
@@ -1756,6 +1752,9 @@ def map_sampling_shot_diagonal(
     }
 
 
+_Y00_NORM = 1.0 / np.sqrt(4.0 * np.pi)
+
+
 def _yamamoto_xi_kernels_lm(
     w_a,
     w_b,
@@ -1764,23 +1763,39 @@ def _yamamoto_xi_kernels_lm(
     *,
     deconvolve_mas: bool,
     wh_safe,
+    ylm_x_cache: Mapping[tuple[int, int], NDArray[np.floating]] | None = None,
+    wb_tilde: NDArray[np.complexfloating] | None = None,
+    wa_eq_wb: bool = False,
 ) -> dict[tuple[int, int], NDArray[np.floating]]:
     """Real-space Yamamoto kernels ``Q_{LM}(s) = IFFT[FFT[w_A Y_{LM}] FFT[w_B]*]``."""
     w_a_np = np.asarray(w_a, dtype=float)
-    w_b_np = np.asarray(w_b, dtype=float)
     shape = tuple(w_a_np.shape)
     axes = tuple(range(len(shape)))
-    wb_tilde = np.fft.rfftn(w_b_np, norm="forward")
-    if deconvolve_mas:
-        wb_tilde = wb_tilde / wh_safe
+    if wb_tilde is None:
+        w_b_np = np.asarray(w_b, dtype=float)
+        wb_tilde = np.fft.rfftn(w_b_np, norm="forward")
+        if deconvolve_mas:
+            wb_tilde = wb_tilde / wh_safe
     wb_conj = np.conj(wb_tilde)
     xi: dict[tuple[int, int], NDArray[np.floating]] = {}
     for L, M in needed_LM:
-        ylm = get_real_Ylm(L, M)
-        c_rfft = np.fft.rfftn(w_a_np * ylm(*xhat), norm="forward")
-        if deconvolve_mas:
-            c_rfft = c_rfft / wh_safe
-        xi[(int(L), int(M))] = np.fft.irfftn(c_rfft * wb_conj, s=shape, axes=axes)
+        key = (int(L), int(M))
+        if key == (0, 0):
+            if wa_eq_wb:
+                c_rfft = wb_tilde * _Y00_NORM
+            else:
+                c_rfft = np.fft.rfftn(w_a_np, norm="forward") * _Y00_NORM
+                if deconvolve_mas:
+                    c_rfft = c_rfft / wh_safe
+        else:
+            if ylm_x_cache is not None and key in ylm_x_cache:
+                yx = ylm_x_cache[key]
+            else:
+                yx = get_real_Ylm(L, M)(*xhat)
+            c_rfft = np.fft.rfftn(w_a_np * yx, norm="forward")
+            if deconvolve_mas:
+                c_rfft = c_rfft / wh_safe
+        xi[key] = np.fft.irfftn(c_rfft * wb_conj, s=shape, axes=axes)
     return xi
 
 
@@ -1798,6 +1813,8 @@ def _yamamoto_xi_kernels(w, xhat, ells_out, *, deconvolve_mas, wh_safe):
         needed,
         deconvolve_mas=deconvolve_mas,
         wh_safe=wh_safe,
+        wb_tilde=w_tilde,
+        wa_eq_wb=True,
     )
     return xi, w_tilde
 
@@ -1892,7 +1909,7 @@ def _execute_mesh_window(
             raise ValueError(f"w_mas shape {wh.shape} != rFFT shape {rfft_shape}")
         wh_safe = np.where(np.abs(wh) > 1e-30, wh, 1.0)
 
-    khat = unit_khat_from_k_vec(ps.k_vec)
+    khat = ps._khat() if hasattr(ps, "_khat") else unit_khat_from_k_vec(ps.k_vec)
     xhat = ps.los_xhat
     inv_d = None
     if do_wa:
@@ -1936,9 +1953,21 @@ def _execute_mesh_window(
 
     # |k| shell of each theory node (Voronoi on k_in) and of each output bin
     shell_edges = np.concatenate(([0.0], 0.5 * (k_in_np[:-1] + k_in_np[1:]), [np.inf]))
-    in_shell = [
-        (k_mode >= shell_edges[j]) & (k_mode < shell_edges[j + 1]) for j in range(n_in)
-    ]
+    if n_in > 0 and (n_in == 1 or np.all(np.diff(k_in_np) > 0)):
+        shell_of = np.searchsorted(shell_edges, k_mode, side="right") - 1
+        in_range = (shell_of >= 0) & (shell_of < n_in)
+        valid_pos = np.flatnonzero(in_range)
+        so_valid = shell_of[valid_pos]
+        order_s = np.argsort(so_valid, kind="mergesort")
+        sorted_pos = valid_pos[order_s]
+        counts_s = np.bincount(so_valid, minlength=n_in)
+        splits_s = np.cumsum(counts_s[:-1])
+        shell_idx = list(np.split(sorted_pos, splits_s))
+    else:
+        shell_idx = [
+            np.flatnonzero((k_mode >= shell_edges[j]) & (k_mode < shell_edges[j + 1]))
+            for j in range(n_in)
+        ]
 
     pk_mu = None
     if theory_kmu is not None:
@@ -2037,12 +2066,25 @@ def _execute_mesh_window(
                 arr_k[0, 0, 0] = 0.0
             ylm_k[(ell_k, m_k)] = arr_k
 
+    all_x_LM = sorted(set(needed_LM_plain) | set(needed_LM_wa))
+    ylm_x_cache: dict[tuple[int, int], NDArray[np.floating]] = {}
+    for L, M in all_x_LM:
+        if (L, M) == (0, 0):
+            continue
+        ylm_x_cache[(int(L), int(M))] = np.asarray(
+            get_real_Ylm(L, M)(*xhat), dtype=float
+        )
+
     def _pair_weights(w_tracer1):
         w_t2 = w2 if is_cross else w_tracer1
         return (w_tracer1, w_t2) if los_use == "firstpoint" else (w_t2, w_tracer1)
 
     def _build_xi_pair(w_tracer1):
         w_a, w_b = _pair_weights(w_tracer1)
+        wa_eq_wb = w_a is w_b
+        wb_tilde = np.fft.rfftn(np.asarray(w_b, dtype=float), norm="forward")
+        if deconvolve_mas:
+            wb_tilde = wb_tilde / wh_safe
         xi_plain = (
             _yamamoto_xi_kernels_lm(
                 w_a,
@@ -2051,6 +2093,9 @@ def _execute_mesh_window(
                 needed_LM_plain,
                 deconvolve_mas=deconvolve_mas,
                 wh_safe=wh_safe,
+                ylm_x_cache=ylm_x_cache,
+                wb_tilde=wb_tilde,
+                wa_eq_wb=wa_eq_wb,
             )
             if needed_LM_plain
             else {}
@@ -2063,6 +2108,9 @@ def _execute_mesh_window(
                 needed_LM_wa,
                 deconvolve_mas=deconvolve_mas,
                 wh_safe=wh_safe,
+                ylm_x_cache=ylm_x_cache,
+                wb_tilde=wb_tilde,
+                wa_eq_wb=False,
             )
             if needed_LM_wa
             else None
@@ -2158,90 +2206,360 @@ def _execute_mesh_window(
                 )
             diag_c[tuple(int(v) for v in key)] = a
 
-    def _shell_base_rfft(j, extra=None):
-        t_rfft = ms * in_shell[j].reshape(rfft_shape)
-        if extra is not None:
-            t_rfft = t_rfft * np.asarray(extra, dtype=float).reshape(rfft_shape)
-        if pk_mu is not None:
-            t_rfft = t_rfft * pk_mu
-        return t_rfft
+    ms_flat = ms.ravel()
+    pk_mu_flat = None if pk_mu is None else pk_mu.ravel()
+    ylm_k_flat = {key: arr.ravel() for key, arr in ylm_k.items()}
 
-    def _theory_phis(j, extra=None) -> dict[int, dict[int, NDArray[np.floating]]]:
-        """Real-space theory shell IFFTs ``Phi[ell'][m'](s)`` for all ``ell'``."""
-        base = _shell_base_rfft(j, extra=extra)
-        phis: dict[int, dict[int, NDArray[np.floating]]] = {}
+    # Fast exact pre-sum path for full 3D model cubes: linearity of irfftn,
+    # Gaunt contraction, and rfftn collapses O(n_in) column FFTs into a single
+    # pass of sum(2*ell'+1) irfftns + sum(2*ell+1) rfftns.
+    if (
+        want_s == "cubes"
+        and in_bin_weights is None
+        and weight_list is None
+        and columns is None
+    ):
+        xi_plain, xi_wa = xi_pair
+        phi_tot: dict[int, dict[int, NDArray[np.floating]]] = {}
+        base_tot_0 = None
         for ellp in ells_in_t:
+            base_lp = np.zeros(rfft_shape, dtype=float)
+            base_lp_flat = base_lp.ravel()
+            for j in range(n_in):
+                idx_j = shell_idx[j]
+                if idx_j.size == 0:
+                    continue
+                if pk_mu_flat is not None:
+                    base_lp_flat[idx_j] = ms_flat[idx_j] * pk_mu_flat[idx_j]
+                elif theory_by_ell is not None:
+                    amp_j = float(theory_by_ell[ellp][j])
+                    if amp_j != 0.0:
+                        base_lp_flat[idx_j] = ms_flat[idx_j] * amp_j
+                else:
+                    base_lp_flat[idx_j] = ms_flat[idx_j]
             if ellp == 0:
-                phis[0] = {0: np.fft.irfftn(base.astype(complex), s=shape, axes=axes)}
+                base_tot_0 = base_lp
+                phi_tot[0] = {0: np.fft.irfftn(base_lp, s=shape, axes=axes)}
+            elif ellp % 2 == 0:
+                phi_tot[ellp] = {
+                    mp: np.fft.irfftn(base_lp * ylm_k[(ellp, mp)], s=shape, axes=axes)
+                    for mp in range(-ellp, ellp + 1)
+                }
             else:
-                eta = (1j * sigma_los) if (ellp % 2) else 1.0
-                phi_lp: dict[int, NDArray[np.floating]] = {}
-                for mp in range(-ellp, ellp + 1):
-                    t_mp = (base * ylm_k[(ellp, mp)]).astype(complex) * eta
-                    phi_lp[mp] = np.fft.irfftn(t_mp, s=shape, axes=axes)
-                phis[ellp] = phi_lp
-        return phis
+                eta = 1j * sigma_los
+                phi_tot[ellp] = {
+                    mp: np.fft.irfftn(
+                        (base_lp * ylm_k[(ellp, mp)]) * eta, s=shape, axes=axes
+                    )
+                    for mp in range(-ellp, ellp + 1)
+                }
 
-    def _fill_from_xi(xi_both, phis, j, mask=None, accumulate=False, in_mask=None):
-        xi_plain, xi_wa = xi_both
-        sel = valid if mask is None else mask
-        t_diag = None
-        if diag_c is not None and 0 in ells_in_t:
-            sel_in = in_shell[j] if in_mask is None else (in_shell[j] & in_mask)
-            t_diag = ms * sel_in.reshape(rfft_shape)
-            if pk_mu is not None:
-                t_diag = t_diag * pk_mu
-
-        for i_in, ellp in enumerate(ells_in_t):
-            xi_use = xi_wa if (do_wa and (ellp % 2)) else xi_plain
-            phi_lp = phis[ellp]
-            pref_lp = 1.0 if ellp == 0 else (4.0 * np.pi / (2 * ellp + 1))
-            amp = (
-                1.0
-                if (pk_mu is not None or theory_by_ell is None)
-                else float(theory_by_ell[ellp][j])
-            )
-            col_idx = i_in * n_in + j
-            for i_ell, ell in enumerate(ells_out_t):
-                cube = np.zeros(rfft_shape, dtype=complex)
-                for m in range(-ell, ell + 1):
+        pref_map = {
+            ellp: (1.0 if ellp == 0 else (4.0 * np.pi / (2 * ellp + 1)))
+            for ellp in ells_in_t
+        }
+        f_sum = np.empty(shape, dtype=float)
+        for ell in ells_out_t:
+            cube_r = np.zeros(rfft_shape, dtype=float)
+            is_odd_out = bool(ell % 2)
+            for m in range(-ell, ell + 1):
+                f_sum.fill(0.0)
+                has_f_sum = False
+                for ellp in ells_in_t:
+                    if ellp == 0 and leg_s is not None and (ell, m) in leg_s:
+                        continue
+                    xi_use = xi_wa if (do_wa and (ellp % 2)) else xi_plain
+                    phi_lp = phi_tot[ellp]
+                    pref_lp = pref_map[ellp]
                     if ellp == 0:
-                        F_lm = xi_use[(ell, m)] * phi_lp[0]
+                        f_sum += xi_use[(ell, m)] * phi_lp[0]
                     else:
-                        F_lm = np.zeros(shape, dtype=float)
                         for lm_key, mp_terms in gaunt_grouped[(ell, m, ellp)]:
                             if len(mp_terms) == 1:
                                 mp0, g0 = mp_terms[0]
-                                F_lm += (g0 * xi_use[lm_key]) * phi_lp[mp0]
+                                f_sum += ((pref_lp * g0) * xi_use[lm_key]) * phi_lp[mp0]
                             else:
                                 comb = mp_terms[0][1] * phi_lp[mp_terms[0][0]]
                                 for mp_k, g_k in mp_terms[1:]:
                                     comb = comb + g_k * phi_lp[mp_k]
-                                F_lm += xi_use[lm_key] * comb
-                    term = np.fft.rfftn(F_lm) * (n_grid * pref_lp)
-                    if ellp == 0 and leg_s is not None and (ell, m) in leg_s:
-                        term = term * leg_s[(ell, m)]
-                    cube = cube + ylm_k[(ell, m)] * term
-                    if ellp == 0 and t_diag is not None and (ell, m) in diag_c:
-                        cube = cube + ylm_k[(ell, m)] * (diag_c[(ell, m)] * t_diag)
-                part = (sigma_los * np.imag(cube)) if (ell % 2) else np.real(cube)
-                p3d = (4.0 * np.pi) * R * part * oms
-                if want_s == "cubes":
-                    acc_cubes[ell] += amp * p3d
-                    continue
-                binned = (
-                    np.bincount(
-                        bin_idx[sel],
-                        weights=(p3d.ravel() * k1dweights)[sel],
-                        minlength=n_out,
-                    )
-                    / w_bin
-                )
-                rows = slice(i_ell * n_out, (i_ell + 1) * n_out)
-                if mask is None and not accumulate:
-                    matrix[rows, col_idx] = np.nan_to_num(binned)
+                                f_sum += (pref_lp * xi_use[lm_key]) * comb
+                    has_f_sum = True
+                if has_f_sum:
+                    t_rfft = np.fft.rfftn(f_sum)
+                    part_m = (sigma_los * t_rfft.imag) if is_odd_out else t_rfft.real
+                    cube_r += ylm_k[(ell, m)] * (part_m * n_grid)
+                if 0 in ells_in_t and leg_s is not None and (ell, m) in leg_s:
+                    t_rfft0 = np.fft.rfftn(xi_plain[(ell, m)] * phi_tot[0][0])
+                    part_m0 = (sigma_los * t_rfft0.imag) if is_odd_out else t_rfft0.real
+                    cube_r += ylm_k[(ell, m)] * (part_m0 * n_grid * leg_s[(ell, m)])
+                if (
+                    0 in ells_in_t
+                    and diag_c is not None
+                    and base_tot_0 is not None
+                    and (ell, m) in diag_c
+                    and not is_odd_out
+                ):
+                    cube_r += ylm_k[(ell, m)] * (diag_c[(ell, m)] * base_tot_0)
+            acc_cubes[ell] = ((4.0 * np.pi) * R) * cube_r * oms
+        if progress is not None:
+            for _ in range(n_in):
+                progress()
+        return acc_cubes
+
+    work_r = np.zeros(rfft_shape, dtype=float)
+    work_r_flat = work_r.ravel()
+    has_odd_in = any(e % 2 for e in ells_in_t)
+    work_c = np.zeros(rfft_shape, dtype=complex) if has_odd_in else None
+    work_c_flat = None if work_c is None else work_c.ravel()
+
+    # Pre-slice valid modes once for fast real-float64 matrix column binning
+    valid_idx = np.flatnonzero(valid)
+    bin_idx_v = bin_idx[valid_idx]
+    oms_w_flat = oms.ravel() * k1dweights
+    oms_w_v = oms_w_flat[valid_idx]
+    ylm_k_v = {
+        (ell, m): ylm_k_flat[(ell, m)][valid_idx]
+        for ell in ells_out_t
+        for m in range(-ell, ell + 1)
+    }
+    ylm_k_v_mat = {
+        ell: np.stack([ylm_k_v[(ell, m)] for m in range(-ell, ell + 1)], axis=0)
+        for ell in ells_out_t
+    }
+    leg_s_v = (
+        None
+        if leg_s is None
+        else {key: arr.ravel()[valid_idx] for key, arr in leg_s.items()}
+    )
+    diag_c_v = (
+        None
+        if diag_c is None
+        else {key: arr.ravel()[valid_idx] for key, arr in diag_c.items()}
+    )
+    t_diag_buf = np.zeros(rfft_shape, dtype=float) if diag_c is not None else None
+    t_diag_flat = None if t_diag_buf is None else t_diag_buf.ravel()
+    f_lm_buf = np.empty(shape, dtype=float)
+
+    # When xi_pair is reused across columns (untapered/unbeamed matrix build) and
+    # the pre-contracted Gaunt kernel stack fits comfortably in RAM (<= 200 MB),
+    # contract Q_{LM} over (L, M) once per (ell', ell) and run batched rfftn over m.
+    q_batched: dict[tuple[int, int], NDArray[np.floating]] | None = None
+    if want_s == "matrix" and in_bin_weights is None and weight_list is None:
+        est_elems = sum(
+            (2 * ell + 1) * (1 if ellp == 0 else (2 * ellp + 1)) * n_grid
+            for ellp in ells_in_t
+            for ell in ells_out_t
+        )
+        if est_elems * 8 <= 200_000_000:
+            xi_plain_b, xi_wa_b = xi_pair
+            q_batched = {}
+            for ellp in ells_in_t:
+                xi_use_b = xi_wa_b if (do_wa and (ellp % 2)) else xi_plain_b
+                if ellp == 0:
+                    for ell in ells_out_t:
+                        q_batched[(0, ell)] = np.stack(
+                            [xi_use_b[(ell, m)] for m in range(-ell, ell + 1)],
+                            axis=0,
+                        )
                 else:
-                    matrix[rows, col_idx] += np.nan_to_num(binned)
+                    n_mp = 2 * ellp + 1
+                    for ell in ells_out_t:
+                        n_m = 2 * ell + 1
+                        arr_q = np.zeros((n_m, n_mp, n_grid), dtype=float)
+                        for im, m in enumerate(range(-ell, ell + 1)):
+                            for lm_key, mp_terms in gaunt_grouped[(ell, m, ellp)]:
+                                q_flat = xi_use_b[lm_key].ravel()
+                                for mp, g_val in mp_terms:
+                                    arr_q[im, mp + ellp] += g_val * q_flat
+                        q_batched[(ellp, ell)] = arr_q
+
+    def _theory_phis(j, extra=None) -> dict[int, dict[int, NDArray[np.floating]]]:
+        """Real-space theory shell IFFTs ``Phi[ell'][m'](s)`` for all ``ell'``."""
+        idx_j = shell_idx[j]
+        vals = ms_flat[idx_j]
+        if extra is not None:
+            vals = vals * np.asarray(extra, dtype=float).ravel()[idx_j]
+        if pk_mu_flat is not None:
+            vals = vals * pk_mu_flat[idx_j]
+        phis: dict[int, dict[int, NDArray[np.floating]]] = {}
+        for ellp in ells_in_t:
+            if ellp == 0:
+                work_r_flat[idx_j] = vals
+                phis[0] = {0: np.fft.irfftn(work_r, s=shape, axes=axes)}
+                work_r_flat[idx_j] = 0.0
+            elif ellp % 2 == 0:
+                phi_lp: dict[int, NDArray[np.floating]] = {}
+                for mp in range(-ellp, ellp + 1):
+                    work_r_flat[idx_j] = vals * ylm_k_flat[(ellp, mp)][idx_j]
+                    phi_lp[mp] = np.fft.irfftn(work_r, s=shape, axes=axes)
+                    work_r_flat[idx_j] = 0.0
+                phis[ellp] = phi_lp
+            else:
+                eta = 1j * sigma_los
+                phi_lp = {}
+                for mp in range(-ellp, ellp + 1):
+                    work_c_flat[idx_j] = (vals * ylm_k_flat[(ellp, mp)][idx_j]) * eta
+                    phi_lp[mp] = np.fft.irfftn(work_c, s=shape, axes=axes)
+                    work_c_flat[idx_j] = 0.0
+                phis[ellp] = phi_lp
+        return phis
+
+    def _fill_from_xi(xi_both, phis, j, mask=None, accumulate=False, in_idx=None):
+        xi_plain, xi_wa = xi_both
+        buf = f_lm_buf
+        use_fast_valid = want_s == "matrix" and mask is None
+        if want_s == "matrix" and not use_fast_valid:
+            sel_idx = np.flatnonzero(mask)
+            bin_idx_s = bin_idx[sel_idx]
+            oms_w_s = oms_w_flat[sel_idx]
+        else:
+            sel_idx = valid_idx
+            bin_idx_s = bin_idx_v
+            oms_w_s = oms_w_v
+
+        t_diag_sel = None
+        diag_in_idx = None
+        if diag_c is not None and 0 in ells_in_t:
+            diag_in_idx = shell_idx[j] if in_idx is None else in_idx
+            if diag_in_idx.size > 0:
+                d_vals = ms_flat[diag_in_idx]
+                if pk_mu_flat is not None:
+                    d_vals = d_vals * pk_mu_flat[diag_in_idx]
+                t_diag_flat[diag_in_idx] = d_vals
+                t_diag_sel = t_diag_buf if want_s == "cubes" else t_diag_flat[sel_idx]
+
+        try:
+            for i_in, ellp in enumerate(ells_in_t):
+                xi_use = xi_wa if (do_wa and (ellp % 2)) else xi_plain
+                phi_lp = phis[ellp]
+                pref_lp = 1.0 if ellp == 0 else (4.0 * np.pi / (2 * ellp + 1))
+                amp = (
+                    1.0
+                    if (pk_mu is not None or theory_by_ell is None)
+                    else float(theory_by_ell[ellp][j])
+                )
+                col_idx = i_in * n_in + j
+                phi_mat = (
+                    np.stack(
+                        [phi_lp[mp].ravel() for mp in range(-ellp, ellp + 1)],
+                        axis=0,
+                    )
+                    if (use_fast_valid and q_batched is not None and ellp != 0)
+                    else None
+                )
+                for i_ell, ell in enumerate(ells_out_t):
+                    is_odd_out = bool(ell % 2)
+                    scale_c = (n_grid * pref_lp) * (sigma_los if is_odd_out else 1.0)
+                    if want_s == "cubes":
+                        cube_r = np.zeros(rfft_shape, dtype=float)
+                        for m in range(-ell, ell + 1):
+                            if ellp == 0:
+                                np.multiply(xi_use[(ell, m)], phi_lp[0], out=buf)
+                            else:
+                                buf.fill(0.0)
+                                for lm_key, mp_terms in gaunt_grouped[(ell, m, ellp)]:
+                                    if len(mp_terms) == 1:
+                                        mp0, g0 = mp_terms[0]
+                                        buf += (g0 * xi_use[lm_key]) * phi_lp[mp0]
+                                    else:
+                                        comb = mp_terms[0][1] * phi_lp[mp_terms[0][0]]
+                                        for mp_k, g_k in mp_terms[1:]:
+                                            comb = comb + g_k * phi_lp[mp_k]
+                                        buf += xi_use[lm_key] * comb
+                            t_rfft = np.fft.rfftn(buf)
+                            part_m = t_rfft.imag if is_odd_out else t_rfft.real
+                            if ellp == 0 and leg_s is not None and (ell, m) in leg_s:
+                                part_m = part_m * leg_s[(ell, m)]
+                            cube_r += ylm_k[(ell, m)] * part_m
+                        cube_r *= scale_c
+                        if ellp == 0 and t_diag_sel is not None and not is_odd_out:
+                            for m in range(-ell, ell + 1):
+                                if (ell, m) in diag_c:
+                                    cube_r += ylm_k[(ell, m)] * (
+                                        diag_c[(ell, m)] * t_diag_sel
+                                    )
+                        acc_cubes[ell] += (amp * (4.0 * np.pi) * R) * cube_r * oms
+                        continue
+
+                    if use_fast_valid and q_batched is not None:
+                        if ellp == 0:
+                            f_all = q_batched[(0, ell)] * phi_lp[0][None, ...]
+                        else:
+                            f_all = np.einsum(
+                                "mkn,kn->mn", q_batched[(ellp, ell)], phi_mat
+                            ).reshape((2 * ell + 1,) + shape)
+                        t_rfft_all = np.fft.rfftn(f_all, axes=(-3, -2, -1)).reshape(
+                            (2 * ell + 1, -1)
+                        )[:, sel_idx]
+                        part_all = t_rfft_all.imag if is_odd_out else t_rfft_all.real
+                        if ellp == 0 and leg_s_v is not None:
+                            part_all = part_all.copy()
+                            for im, m in enumerate(range(-ell, ell + 1)):
+                                if (ell, m) in leg_s_v:
+                                    part_all[im] *= leg_s_v[(ell, m)]
+                        cube_v = np.einsum("mv,mv->v", ylm_k_v_mat[ell], part_all)
+                    else:
+                        cube_v = np.zeros(sel_idx.size, dtype=float)
+                        for m in range(-ell, ell + 1):
+                            if ellp == 0:
+                                np.multiply(xi_use[(ell, m)], phi_lp[0], out=buf)
+                            else:
+                                buf.fill(0.0)
+                                for lm_key, mp_terms in gaunt_grouped[(ell, m, ellp)]:
+                                    if len(mp_terms) == 1:
+                                        mp0, g0 = mp_terms[0]
+                                        buf += (g0 * xi_use[lm_key]) * phi_lp[mp0]
+                                    else:
+                                        comb = mp_terms[0][1] * phi_lp[mp_terms[0][0]]
+                                        for mp_k, g_k in mp_terms[1:]:
+                                            comb = comb + g_k * phi_lp[mp_k]
+                                        buf += xi_use[lm_key] * comb
+                            t_sel = np.fft.rfftn(buf).ravel()[sel_idx]
+                            part_m = t_sel.imag if is_odd_out else t_sel.real
+                            if ellp == 0 and leg_s is not None and (ell, m) in leg_s:
+                                ls_m = (
+                                    leg_s_v[(ell, m)]
+                                    if use_fast_valid
+                                    else leg_s[(ell, m)].ravel()[sel_idx]
+                                )
+                                part_m = part_m * ls_m
+                            yk_m = (
+                                ylm_k_v[(ell, m)]
+                                if use_fast_valid
+                                else ylm_k_flat[(ell, m)][sel_idx]
+                            )
+                            cube_v += yk_m * part_m
+                    cube_v *= scale_c
+                    if ellp == 0 and t_diag_sel is not None and not is_odd_out:
+                        for m in range(-ell, ell + 1):
+                            if (ell, m) in diag_c:
+                                dc_m = (
+                                    diag_c_v[(ell, m)]
+                                    if use_fast_valid
+                                    else diag_c[(ell, m)].ravel()[sel_idx]
+                                )
+                                yk_m = (
+                                    ylm_k_v[(ell, m)]
+                                    if use_fast_valid
+                                    else ylm_k_flat[(ell, m)][sel_idx]
+                                )
+                                cube_v += yk_m * (dc_m * t_diag_sel)
+                    binned = (
+                        np.bincount(
+                            bin_idx_s,
+                            weights=cube_v * (((4.0 * np.pi) * R) * oms_w_s),
+                            minlength=n_out,
+                        )
+                        / w_bin
+                    )
+                    rows = slice(i_ell * n_out, (i_ell + 1) * n_out)
+                    if mask is None and not accumulate:
+                        matrix[rows, col_idx] = np.nan_to_num(binned)
+                    else:
+                        matrix[rows, col_idx] += np.nan_to_num(binned)
+        finally:
+            if diag_in_idx is not None and diag_in_idx.size > 0:
+                t_diag_flat[diag_in_idx] = 0.0
 
     col_j = None
     col_gj = None
@@ -2253,7 +2571,7 @@ def _execute_mesh_window(
             col_j = {int(j) for j in col_list}
 
     if in_bin_weights is not None:
-        empty_in = np.zeros(k_mode.size, dtype=bool)
+        empty_idx = np.empty(0, dtype=np.intp)
         for g in range(n_gin):
             if gi_flat is not None:
                 sel_g = gi_flat == g
@@ -2268,9 +2586,10 @@ def _execute_mesh_window(
                     continue
                 if col_j is not None and j not in col_j:
                     continue
-                if not np.any(in_shell[j]):
+                idx_j = shell_idx[j]
+                if idx_j.size == 0:
                     continue
-                if sel_g is not None and not np.any(in_shell[j] & sel_g):
+                if sel_g is not None and not np.any(sel_g[idx_j]):
                     continue
                 if column_empty is not None and column_empty(j, g):
                     continue
@@ -2286,15 +2605,15 @@ def _execute_mesh_window(
                     )
                 xi_g = _build_xi_pair(cube_g)
                 if sel_g is not None:
-                    in_mask = sel_g
+                    in_idx = idx_j[sel_g[idx_j]]
                 else:
-                    in_mask = in_shell[j] if g == 0 else empty_in
+                    in_idx = idx_j if g == 0 else empty_idx
                 _fill_from_xi(
                     xi_g,
                     _theory_phis(j, extra=extra_g),
                     j,
                     accumulate=True,
-                    in_mask=in_mask,
+                    in_idx=in_idx,
                 )
                 if progress is not None:
                     progress()
@@ -2304,7 +2623,7 @@ def _execute_mesh_window(
                 continue
             if col_gj is not None and j not in {jj for _, jj in col_gj}:
                 continue
-            if not np.any(in_shell[j]):
+            if shell_idx[j].size == 0:
                 if progress is not None:
                     progress()
                 continue
@@ -2312,7 +2631,7 @@ def _execute_mesh_window(
             if progress is not None:
                 progress()
     else:
-        j_iter = [j for j in range(n_in) if np.any(in_shell[j])]
+        j_iter = [j for j in range(n_in) if shell_idx[j].size > 0]
         if col_j is not None:
             j_iter = [j for j in j_iter if j in col_j]
         phis_list = {j: _theory_phis(j) for j in j_iter}

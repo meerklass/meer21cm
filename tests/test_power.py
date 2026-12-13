@@ -1449,3 +1449,136 @@ def test_rfft_mode_multiplicity_matches_full_fftn_and_zeros_cubic_p2():
     mean_raw = float(np.sum((w_raw * l2)[shell]) / np.sum(w_raw[shell]))
     assert abs(mean_mult) < 1e-14
     assert abs(mean_raw) > 0.05
+
+
+def test_bin_3d_to_1d_fast_path_edge_cases():
+    """O(N) bin_3d_to_1d matches dense mask semantics on empty, boundary, duplicate, weighted & complex inputs."""
+    from meer21cm.power_ops import bin_3d_to_1d
+
+    def _naive_bin_3d_to_1d(
+        ps3d, kfield, k1dedges, weights=None, error=False, vectorize=False
+    ):
+        if not vectorize:
+            ps3d = np.array(ps3d)[None, ...]
+        if weights is None:
+            weights = np.ones_like(ps3d[0])
+        ps3d = np.array(ps3d).reshape(len(ps3d), -1)
+        kfield = np.array(kfield).ravel()
+        weights = np.array(weights).ravel()
+        indx = (kfield[:, None] >= k1dedges[None, :-1]) * (
+            kfield[:, None] < k1dedges[None, 1:]
+        )
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ps1d = np.sum(
+                ps3d[:, :, None] * indx[None, :, :] * weights[None, :, None], 1
+            ) / np.sum(indx[None, :, :] * weights[None, :, None], 1)
+            k1deff = np.sum(kfield[:, None] * indx * weights[:, None], 0) / np.sum(
+                indx * weights[:, None], 0
+            )
+            if error:
+                ps1derr = np.sqrt(
+                    np.sum(
+                        (ps3d[:, :, None] - ps1d[:, None, :]) ** 2
+                        * (indx[None, :, :] * weights[None, :, None]) ** 2,
+                        1,
+                    )
+                    / np.sum((indx[None, :, :] * weights[None, :, None]), 1) ** 2
+                )
+        if not vectorize:
+            ps1d = ps1d[0]
+            if error:
+                ps1derr = ps1derr[0]
+        nmodes = np.sum(indx * (weights[:, None] > 0), 0)
+        return (ps1d, ps1derr, k1deff, nmodes) if error else (ps1d, k1deff, nmodes)
+
+    rng = np.random.default_rng(101)
+    k = np.array([0.0, 0.1, 0.15, 0.2, 0.2, 0.25, 0.3, 0.4, 0.55, 0.6]).reshape(2, 5)
+    w = np.array([0.0, 1.0, 0.0, 2.5, 0.5, 1.2, 3.0, 0.0, 1.5, 2.0]).reshape(2, 5)
+    # Edges include an empty bin [0.35, 0.50), a zero-width duplicate [0.2, 0.2), and boundary hits
+    edges = np.array([0.1, 0.2, 0.2, 0.35, 0.5, 0.6])
+    ps_single = rng.normal(size=(2, 5))
+    ps_vec = rng.normal(size=(3, 2, 5))
+    ps_cpx = ps_single + 1j * rng.normal(size=(2, 5))
+
+    for arr, vec in ((ps_single, False), (ps_vec, True), (ps_cpx, False)):
+        for weights in (None, w):
+            for err in (False, True):
+                got = bin_3d_to_1d(
+                    arr, k, edges, weights=weights, error=err, vectorize=vec
+                )
+                ref = _naive_bin_3d_to_1d(
+                    arr, k, edges, weights=weights, error=err, vectorize=vec
+                )
+                assert len(got) == len(ref)
+                for g_i, r_i in zip(got, ref):
+                    np.testing.assert_allclose(
+                        g_i, r_i, rtol=1e-13, atol=1e-13, equal_nan=True
+                    )
+
+
+def test_power_kmu_on_grid_preserves_3d_caches_and_matches_power_kmu():
+    """Direct power_kmu_on_grid matches power_kmu to <1e-13 without wiping 3D model caches."""
+    model = ModelPowerSpectrum(
+        tracer_bias_1=1.4,
+        tracer_bias_2=2.2,
+        sigma_v_1=250.0,
+        sigma_v_2=150.0,
+        sigma_z_1=0.002,
+        sigma_z_2=0.0,
+        cross_coeff=0.85,
+        mean_amp_1=2.5,
+        mean_amp_2=0.7,
+        kaiser_rsd=True,
+        fog_profile="lorentz",
+    )
+    # Populate 3D caches on model's own kmode / mumode
+    p_m0 = model.auto_power_matter_model_r.copy()
+    p_t1_0 = model.auto_power_tracer_1_model_noobs.copy()
+    p_t2_0 = model.auto_power_tracer_2_model_noobs.copy()
+    p_cx_0 = model.cross_power_tracer_model_noobs.copy()
+    id_m = id(model._auto_power_matter_model_r)
+
+    k_in = np.geomspace(0.02, 0.3, 12)
+    mu = np.linspace(-1.0, 1.0, 11)
+    for which in ("auto_1", "auto_2", "cross"):
+        for inc_amp in (False, True):
+            got = model.power_kmu_on_grid(
+                k_in, mu, which=which, include_mean_amp=inc_amp
+            )
+            # Verify 3D caches were NOT wiped or mutated
+            assert model._auto_power_matter_model_r is not None
+            assert id(model._auto_power_matter_model_r) == id_m
+            assert model._auto_power_tracer_1_model_noobs is not None
+            assert model._auto_power_tracer_2_model_noobs is not None
+            assert model._cross_power_tracer_model_noobs is not None
+            # Compare against a fresh reference model evaluated directly on (k_mesh, mu_mesh)
+            k_mesh = np.broadcast_to(k_in[:, None], (k_in.size, mu.size)).copy()
+            mu_mesh = np.broadcast_to(mu[None, :], (k_in.size, mu.size)).copy()
+            ref_m = ModelPowerSpectrum(
+                kmode=k_mesh,
+                mumode=mu_mesh,
+                tracer_bias_1=1.4,
+                tracer_bias_2=2.2,
+                sigma_v_1=250.0,
+                sigma_v_2=150.0,
+                sigma_z_1=0.002,
+                sigma_z_2=0.0,
+                cross_coeff=0.85,
+                mean_amp_1=2.5,
+                mean_amp_2=0.7,
+                kaiser_rsd=True,
+                fog_profile="lorentz",
+            )
+            ref = ref_m.power_kmu(which=which, include_mean_amp=inc_amp)
+            np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-13)
+
+    np.testing.assert_allclose(model.auto_power_matter_model_r, p_m0)
+    np.testing.assert_allclose(model.auto_power_tracer_1_model_noobs, p_t1_0)
+    np.testing.assert_allclose(model.auto_power_tracer_2_model_noobs, p_t2_0)
+    np.testing.assert_allclose(model.cross_power_tracer_model_noobs, p_cx_0)
+
+    # H_z_true cache invalidates cleanly when nu changes
+    hz_1 = model.H_z_true
+    model.nu = np.array([800e6, 850e6])
+    assert model._H_z_true is None
+    assert model.H_z_true != hz_1

@@ -896,6 +896,21 @@ class CosmologyCalculator(Specification):
         )
         self._matter_power_spectrum_fnc = matter_power_func
 
+    @property
+    @tagging("cosmo_model", "nu")
+    def H_z_true(self):
+        """
+        Hubble parameter at central redshift ``self.z`` in km s^-1 Mpc^-1
+        for the true (fitted) cosmology.
+        """
+        if getattr(self, "_H_z_true", None) is None:
+            self._H_z_true = float(
+                self.astropy_cosmo_true.H(self.z).to_value(
+                    astropy.units.km / astropy.units.s / astropy.units.Mpc
+                )
+            )
+        return self._H_z_true
+
     def deltaz_to_deltar(self, delta_z):
         """
         Convert a redshift interval delta_z to a comoving distance interval delta_r.
@@ -913,10 +928,8 @@ class CosmologyCalculator(Specification):
         delta_r: float.
             The comoving distance interval in Mpc.
         """
-        cosmo = self.astropy_cosmo_true
-        H_z = cosmo.H(self.z)
-        delta_r = (delta_z * astropy.constants.c / H_z).to("Mpc").value
-        return delta_r
+        c_kms = float(astropy.constants.c.to_value(astropy.units.km / astropy.units.s))
+        return delta_z * c_kms / self.H_z_true
 
     def deltav_to_deltar(self, delta_v):
         """
@@ -933,10 +946,7 @@ class CosmologyCalculator(Specification):
         delta_r: float.
             The comoving distance interval in Mpc.
         """
-        cosmo = self.astropy_cosmo_true
-        H_z = cosmo.H(self.z)
-        delta_r = (1 + self.z) * delta_v / H_z.to("km s^-1 Mpc^-1").value
-        return delta_r
+        return (1 + self.z) * delta_v / self.H_z_true
 
     @property
     @tagging("cosmo_model", "beam")

@@ -2191,3 +2191,144 @@ def test_map_sampling_shot_diagonal_odd_nz_matches_full_fft():
     np.testing.assert_allclose(
         r_top["cols"].sum(axis=0), r_int["cols"].sum(axis=0), rtol=1e-12, atol=1e-12
     )
+
+
+def test_accumulate_cubes_presum_and_q_batched_match_column_sum():
+    """Fast pre-sum want='cubes' and q_batched matrix path match column-by-column sums to <1e-12."""
+    from meer21cm.window import (
+        accumulate_mesh_window_cubes,
+        accumulate_mesh_window_matrices,
+        sum_mesh_window_cubes,
+    )
+
+    weights = _asymmetric_mask((10, 10, 10), (200.0, 200.0, 200.0))
+    fps = FieldPowerSpectrum(
+        np.zeros((10, 10, 10)),
+        np.array([200.0, 200.0, 200.0]),
+        weights_1=weights,
+        los="endpoint",
+        los_observer=np.array([-100.0, -100.0, 350.0]),
+        _skip_specification=True,
+    )
+    fps.k1dbins = np.linspace(0.03, 0.14, 5)
+    kw = np.ones_like(fps.k_mode, dtype=float)
+    kw[0, 0, 0] = 0.0
+    fps.k1dweights = kw
+
+    k_in = np.linspace(0.02, 0.25, 8)
+    theory_ells = {
+        0: 100.0 / (1.0 + (k_in / 0.05) ** 2),
+        2: 40.0 / (1.0 + (k_in / 0.05) ** 2),
+        4: 8.0 / (1.0 + (k_in / 0.05) ** 2),
+    }
+    rng = np.random.default_rng(17)
+    rfft_shape = fps.k_mode.shape
+    diag_c = {
+        (ell, m): rng.normal(scale=1e-2, size=rfft_shape)
+        for ell in (0, 2, 4)
+        for m in range(-ell, ell + 1)
+    }
+
+    # 1. Multi-ell' with wide_angle=True + diag_correction: pre-sum vs column-by-column
+    for wa in (False, True):
+        fast = accumulate_mesh_window_cubes(
+            fps,
+            k_in,
+            weights=weights,
+            ells=(0, 2, 4),
+            ells_in=(0, 2, 4),
+            los="endpoint",
+            wide_angle=wa,
+            diag_correction=diag_c,
+            theory_ells=theory_ells,
+        )
+        partials = [
+            accumulate_mesh_window_cubes(
+                fps,
+                k_in,
+                weights=weights,
+                ells=(0, 2, 4),
+                ells_in=(0, 2, 4),
+                los="endpoint",
+                wide_angle=wa,
+                diag_correction=diag_c,
+                theory_ells=theory_ells,
+                columns=[j],
+            )
+            for j in range(len(k_in))
+        ]
+        ref = sum_mesh_window_cubes(partials)
+        for ell in (0, 2, 4):
+            scale = max(float(np.max(np.abs(ref[ell]))), 1.0)
+            np.testing.assert_allclose(
+                fast[ell], ref[ell], rtol=1e-12, atol=1e-12 * scale
+            )
+
+    # 2. leg_scale + theory_kmu fast pre-sum vs column-by-column
+    leg_s = {
+        (ell, m): 1.0 + 0.05 * rng.normal(size=rfft_shape)
+        for ell in (0, 2)
+        for m in range(-ell, ell + 1)
+    }
+    pk_mu = 100.0 / (1.0 + (fps.k_mode / 0.06) ** 2)
+    fast_kmu = accumulate_mesh_window_cubes(
+        fps,
+        k_in,
+        weights=weights,
+        ells=(0, 2),
+        ells_in=(0,),
+        los="firstpoint",
+        leg_scale=leg_s,
+        theory_kmu=pk_mu,
+    )
+    ref_kmu = sum_mesh_window_cubes(
+        [
+            accumulate_mesh_window_cubes(
+                fps,
+                k_in,
+                weights=weights,
+                ells=(0, 2),
+                ells_in=(0,),
+                los="firstpoint",
+                leg_scale=leg_s,
+                theory_kmu=pk_mu,
+                columns=[j],
+            )
+            for j in range(len(k_in))
+        ]
+    )
+    for ell in (0, 2):
+        scale = max(float(np.max(np.abs(ref_kmu[ell]))), 1.0)
+        np.testing.assert_allclose(
+            fast_kmu[ell], ref_kmu[ell], rtol=1e-12, atol=1e-12 * scale
+        )
+
+    # 3. Batched q_batched matrix path matches chunked column accumulation (wide_angle=True)
+    mat_full = build_mesh_window_matrix(
+        fps,
+        k_in,
+        weights=weights,
+        ells=(0, 2, 4),
+        ells_in=(0, 2, 4),
+        los="endpoint",
+        wide_angle=True,
+    )
+    mat_chunks = accumulate_mesh_window_matrices(
+        [
+            build_mesh_window_matrix(
+                fps,
+                k_in,
+                weights=weights,
+                ells=(0, 2, 4),
+                ells_in=(0, 2, 4),
+                los="endpoint",
+                wide_angle=True,
+                columns=ch,
+            )
+            for ch in ([0, 1, 2, 3], [4, 5, 6, 7])
+        ]
+    )
+    mat_chunks.resum_input_odd_wide_angle(los="endpoint", d=1.0, ells_even=(0, 2, 4))
+    np.testing.assert_allclose(
+        mat_full.matrix, mat_chunks.matrix, rtol=1e-12, atol=1e-12
+    )

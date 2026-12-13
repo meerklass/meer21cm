@@ -197,11 +197,13 @@ def map_sampling_mode_scale(ps, *, z_resolved=True):
     b_t = step_window_attenuation(kx, dperp_mean, p=2) * step_window_attenuation(
         ky, dperp_mean, p=2
     )
-    out = np.zeros((kx.shape[0], ky.shape[1], kz.shape[2]))
-    for c in range(len(chi_ch)):
-        dpar_eff = float(np.sqrt(dpar_ch[c] ** 2 * cos2 + dperp_ch[c] ** 2 * sin2))
-        out = out + b_t * step_window_attenuation(kz, dpar_eff, p=2)
-    return out / len(chi_ch)
+    dpar_eff = np.sqrt(dpar_ch**2 * cos2 + dperp_ch**2 * sin2)
+    kz_1d = np.asarray(ps.k_vec[2], dtype=float)
+    b_z = np.mean(
+        step_window_attenuation(kz_1d[None, :], dpar_eff[:, None], p=2),
+        axis=0,
+    )
+    return b_t * b_z[None, None, :]
 
 
 def _unique_pixel_nhat(ps) -> NDArray[np.floating]:
@@ -378,7 +380,7 @@ def beam_out_mode_scale(
         sigma_beam_ch_in_mpc = np.array([float(sigma_beam_in_mpc)])
     sig_ch = np.atleast_1d(np.asarray(sigma_beam_ch_in_mpc, dtype=float))
     k_abs = np.sqrt(kx**2 + ky**2 + kz**2)
-    khat = unit_khat_from_k_vec(ps.k_vec)
+    khat = ps._khat() if hasattr(ps, "_khat") else unit_khat_from_k_vec(ps.k_vec)
     nhat = _unique_pixel_nhat(ps)
     mean_b = mean_gaussian_beam_on_modes(
         k_abs,
@@ -628,7 +630,7 @@ def beam_mode_group_index(ps, *, n_mu: int = 1):
 
     from .spherical import unit_khat_from_k_vec
 
-    khat = unit_khat_from_k_vec(ps.k_vec)
+    khat = ps._khat() if hasattr(ps, "_khat") else unit_khat_from_k_vec(ps.k_vec)
     nref = np.array(
         [float(np.mean(np.asarray(c, dtype=float))) for c in ps.los_xhat], dtype=float
     )
@@ -821,7 +823,7 @@ def beam_diagonal_correction(
     e_b = e_b * inside
     s_ex = exact_beam_legs(
         k_mode,
-        unit_khat_from_k_vec(ps.k_vec),
+        ps._khat() if hasattr(ps, "_khat") else unit_khat_from_k_vec(ps.k_vec),
         nhat,
         sigma_b,
         e_b,
@@ -898,7 +900,7 @@ def beam_output_cell_masses(
         raise ValueError(f"cell geometry n_cell {nhat.shape[0]} != pix_coor {n_cell}")
 
     k_mode = np.asarray(ps.k_mode, dtype=float).ravel()
-    khat = unit_khat_from_k_vec(ps.k_vec)
+    khat = ps._khat() if hasattr(ps, "_khat") else unit_khat_from_k_vec(ps.k_vec)
     khat_r = tuple(np.asarray(c, dtype=float).ravel() for c in khat)
     g_flat = group_index.ravel()
     masses = np.ones((n_group, n_cell), dtype=float)
@@ -971,7 +973,7 @@ def beam_theory_mode_groups(ps, *, n_mu: int = 4, n_phi: int = 1):
     if n_mu_i == 1 and n_phi_i == 1:
         return np.zeros(shape, dtype=np.int64), 1
 
-    khat = unit_khat_from_k_vec(ps.k_vec)
+    khat = ps._khat() if hasattr(ps, "_khat") else unit_khat_from_k_vec(ps.k_vec)
     nref = _nref_from_los(ps)
     if n_mu_i == 1:
         i_mu = np.zeros(int(np.prod(shape)), dtype=np.int64)
@@ -1234,7 +1236,7 @@ def beam_theory_diagonal_correction(
     shape = k_mode.shape
     s_ex = exact_beam_legs(
         k_mode,
-        unit_khat_from_k_vec(ps.k_vec),
+        ps._khat() if hasattr(ps, "_khat") else unit_khat_from_k_vec(ps.k_vec),
         nhat,
         sigma_b,
         e_b,
@@ -1310,7 +1312,7 @@ def beam_ylm_alpha(ps, labels):
     """
     from .spherical import get_real_Ylm, unit_khat_from_k_vec
 
-    khat = unit_khat_from_k_vec(ps.k_vec)
+    khat = ps._khat() if hasattr(ps, "_khat") else unit_khat_from_k_vec(ps.k_vec)
     shape = np.broadcast_shapes(*(np.asarray(c).shape for c in khat))
     out = []
     for L, M in labels:
@@ -1442,7 +1444,7 @@ def beam_ylm_diagonal_correction(
     shape = k_mode.shape
     s_ex = exact_beam_legs(
         k_mode,
-        unit_khat_from_k_vec(ps.k_vec),
+        ps._khat() if hasattr(ps, "_khat") else unit_khat_from_k_vec(ps.k_vec),
         nhat,
         sigma_b,
         e_b,

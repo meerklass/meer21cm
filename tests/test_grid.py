@@ -555,3 +555,21 @@ def test_multipole_grid_data_to_field_preserves_window_flags():
     assert list(mps.compensate) == [False, False]
     assert mps._data_multipoles is None
     assert mps._window_stale is True
+
+
+def test_interlace_two_fields_rfft_and_separable_parity():
+    """Optimized interlace_two_fields matches full-fftn reference to <1e-14 on odd and even grids."""
+    rng = np.random.default_rng(23)
+    for ndim in ((7, 9, 11), (8, 9, 10), (8, 8, 8)):
+        f1 = rng.normal(size=ndim)
+        f2 = rng.normal(size=ndim)
+        for shift in (0.5, 0.25, -0.3):
+            got = interlace_two_fields(f1, f2, shift)
+            ff1 = np.fft.fftn(f1)
+            ff2 = np.fft.fftn(f2)
+            kh = np.array(
+                np.meshgrid(*[np.fft.fftfreq(n) for n in ndim], indexing="ij")
+            )
+            exp_t = np.prod(np.exp(2j * np.pi * shift * kh), axis=0)
+            ref = np.fft.ifftn(0.5 * (ff1 + exp_t * ff2)).real
+            np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-13)

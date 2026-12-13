@@ -1201,3 +1201,75 @@ def test_cross_auto2_no_deconv_and_smooth_window_which():
     assert not np.allclose(m_a1, m_a2)
     assert not np.allclose(m_a1, m_cr)
     assert mps_s.model_multipoles is not None
+
+
+def test_map_sampling_mode_scale_z_resolved_exact_parity():
+    """1D-first map_sampling_mode_scale(z_resolved=True) matches explicit per-channel 3D sum to <1e-14."""
+    from meer21cm import MockSimulation
+    from meer21cm.multipole_ops import map_sampling_mode_scale
+    from meer21cm.power_ops import step_window_attenuation
+    from meer21cm.util import freq_to_redshift, get_nd_slicer, redshift_to_freq
+
+    nu = np.linspace(redshift_to_freq(0.60), redshift_to_freq(0.45), 24)
+    mock = MockSimulation(
+        nu=nu,
+        ra_range=(145.0, 155.0),
+        dec_range=(-4.0, 4.0),
+        hp_nside=32,
+        downres_factor_transverse=2.5,
+        downres_factor_radial=2.5,
+        box_buffkick=60.0,
+        flat_sky=False,
+        precision=True,
+    )
+    mock.get_enclosing_box()
+    got = map_sampling_mode_scale(mock, z_resolved=True)
+
+    # Explicit per-channel 3D sum reference
+    slicer = get_nd_slicer()
+    kx = np.asarray(mock.k_vec[0][slicer[0]], dtype=float)
+    ky = np.asarray(mock.k_vec[1][slicer[1]], dtype=float)
+    kz = np.asarray(mock.k_vec[2][slicer[2]], dtype=float)
+    cosmo = mock.astropy_cosmo_fiducial
+    theta_pix = float(np.radians(mock.pix_resol))
+    dnu = float(mock.freq_resol)
+    chi_lo = cosmo.comoving_distance(freq_to_redshift(mock.nu + 0.5 * dnu)).value
+    chi_hi = cosmo.comoving_distance(freq_to_redshift(mock.nu - 0.5 * dnu)).value
+    dpar_ch = np.abs(chi_hi - chi_lo)
+    dperp_ch = theta_pix * 0.5 * (chi_lo + chi_hi)
+    pos = np.asarray(mock.pix_coor_in_cartesian, dtype=float).reshape(-1, 3)
+    nrm = np.linalg.norm(pos, axis=1)
+    ok = nrm > 0
+    cos2 = float(np.mean((pos[ok, 2] / nrm[ok]) ** 2))
+    sin2 = 1.0 - cos2
+    dperp_mean = float(mock.pix_resol_in_mpc)
+    b_t = step_window_attenuation(kx, dperp_mean, p=2) * step_window_attenuation(
+        ky, dperp_mean, p=2
+    )
+    ref = np.zeros((kx.shape[0], ky.shape[1], kz.shape[2]))
+    for c in range(len(dpar_ch)):
+        dpar_eff = float(np.sqrt(dpar_ch[c] ** 2 * cos2 + dperp_ch[c] ** 2 * sin2))
+        ref += b_t * step_window_attenuation(kz, dpar_eff, p=2)
+    ref /= len(dpar_ch)
+    np.testing.assert_allclose(got, ref, rtol=1e-14, atol=1e-14)
+
+
+def test_get_arg_list_calls_mesh_operator_kwargs_once(monkeypatch):
+    """get_arg_list_for_window_columns / model_cubes compute _mesh_operator_kwargs only once."""
+    mps = _make_mps(window_ells=(0, 2), kaiser_rsd=True, n_k_in=6)
+    calls = {"n": 0}
+    orig = mps._mesh_operator_kwargs
+
+    def counted(*args, **kwargs):
+        calls["n"] += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(mps, "_mesh_operator_kwargs", counted)
+    args_w = mps.get_arg_list_for_window_columns(n_chunks=2)
+    assert calls["n"] == 1
+    assert len(args_w) == 2
+
+    calls["n"] = 0
+    args_c = mps.get_arg_list_for_model_cubes(n_chunks=2)
+    assert calls["n"] == 1
+    assert len(args_c) == 2

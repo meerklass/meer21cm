@@ -509,6 +509,8 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
             self._invalidate_los_xhat()
         if hasattr(self, "_cached_khat"):
             self._cached_khat = None
+        if hasattr(self, "_k_mode_cache"):
+            self._k_mode_cache = None
         if hasattr(self, "_window_k_in"):
             self._window_k_in = None
         if "box_dep_attr" in dir(self):
@@ -533,6 +535,8 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
             self._invalidate_los_xhat()
         if hasattr(self, "_cached_khat"):
             self._cached_khat = None
+        if hasattr(self, "_k_mode_cache"):
+            self._k_mode_cache = None
         if hasattr(self, "_window_k_in"):
             self._window_k_in = None
         if "box_dep_attr" in dir(self):

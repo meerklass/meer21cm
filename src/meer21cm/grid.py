@@ -243,11 +243,10 @@ def fourier_window_for_assignment(
         https://ui.adsabs.harvard.edu/abs/2016MNRAS.460.3624S.
     """
     p = float(allowed_window_scheme.index(window) + 1)
-    wx, wy, wz = [np.sinc(np.fft.fftfreq(num_mesh[i])) for i in range(3)]
-    window_in_fourier = (
-        wx[:, None, None] * wy[None, :, None] * wz[None, None, : num_mesh[-1] // 2 + 1]
-    ) ** p
-    return window_in_fourier
+    wx = np.sinc(np.fft.fftfreq(num_mesh[0])) ** p
+    wy = np.sinc(np.fft.fftfreq(num_mesh[1])) ** p
+    wz = np.sinc(np.fft.rfftfreq(num_mesh[2])) ** p
+    return wx[:, None, None] * wy[None, :, None] * wz[None, None, :]
 
 
 def compensate_grid_window_effects(
@@ -294,11 +293,20 @@ def interlace_two_fields(
             The interlaced field.
     """
     box_ndim = real_field_1.shape
+    px = np.exp((2j * np.pi * shift) * np.fft.fftfreq(box_ndim[0]))
+    py = np.exp((2j * np.pi * shift) * np.fft.fftfreq(box_ndim[1]))
+    if all(n % 2 == 1 for n in box_ndim):
+        # All-odd box has no Nyquist planes, so rfftn/irfftn matches fftn/ifftn.real
+        # to machine precision with half the FFT work and memory.
+        pz = np.exp((2j * np.pi * shift) * np.fft.rfftfreq(box_ndim[2]))
+        f1 = np.fft.rfftn(real_field_1)
+        f2 = np.fft.rfftn(real_field_2)
+        phase = px[:, None, None] * py[None, :, None] * pz[None, None, :]
+        return np.fft.irfftn(0.5 * (f1 + phase * f2), s=box_ndim, axes=(0, 1, 2))
+    pz = np.exp((2j * np.pi * shift) * np.fft.fftfreq(box_ndim[2]))
     fourier_field_1 = np.fft.fftn(real_field_1)
     fourier_field_2 = np.fft.fftn(real_field_2)
-    kH_2 = [np.fft.fftfreq(box_ndim[i]) for i in range(3)]
-    kH_2 = np.array(np.meshgrid(*kH_2, indexing="ij"))
-    exp_term = np.prod(np.exp(+2 * np.pi * 1j * shift * kH_2), axis=0)
+    exp_term = px[:, None, None] * py[None, :, None] * pz[None, None, :]
     fourier_field_1 = (fourier_field_1 + exp_term * fourier_field_2) / 2
     return np.fft.ifftn(fourier_field_1).real
 
@@ -799,6 +807,8 @@ class LightconeGriddingMixin:
             self._invalidate_los_xhat()
         if hasattr(self, "_cached_khat"):
             self._cached_khat = None
+        if hasattr(self, "_k_mode_cache"):
+            self._k_mode_cache = None
 
     @num_particle_per_pixel.setter
     def num_particle_per_pixel(self, value):
@@ -1333,19 +1343,22 @@ class LightconeGriddingMixin:
         return hi_map_rg, hi_weights_sum, pixel_counts_sum
 
     def _grid_data_to_field(self, partial_sel, shift=0.0, average=True):
-        num_pix = (self.W_HI.sum(-1) > 0).sum()
-        data_particle = self.data[self.W_HI.sum(-1) > 0]
-        weights_particle = self.w_HI[self.W_HI.sum(-1) > 0]
-        num_p = self.num_particle_per_pixel
-        data_particle = [data_particle] * num_p
-        weights_particle = [weights_particle] * num_p
+        active = self.W_HI.sum(-1) > 0
+        num_pix = int(active.sum())
         real_dtype = real_dtype_from_array(self.data)
-        data_particle = np.asarray(data_particle, dtype=real_dtype)[
-            :, partial_sel
-        ].ravel()
-        weights_particle = np.asarray(weights_particle, dtype=real_dtype)[
-            :, partial_sel
-        ].ravel()
+        data_sel = np.asarray(self.data[active][partial_sel], dtype=real_dtype)
+        weights_sel = np.asarray(self.w_HI[active][partial_sel], dtype=real_dtype)
+        num_p = int(self.num_particle_per_pixel)
+        if num_p == 1:
+            data_particle = data_sel.ravel()
+            weights_particle = weights_sel.ravel()
+        else:
+            data_particle = np.broadcast_to(
+                data_sel[None, ...], (num_p,) + data_sel.shape
+            ).ravel()
+            weights_particle = np.broadcast_to(
+                weights_sel[None, ...], (num_p,) + weights_sel.shape
+            ).ravel()
         pix_coor_in_box = self.pix_coor_in_box.reshape(
             (num_p, num_pix, self.nu.size, 3)
         )

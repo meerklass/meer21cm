@@ -38,19 +38,19 @@ def get_renormed_field(
     field: np.ndarray
         The renormalized field.
     """
+    if not mean_center and not unitless:
+        return real_field
     field = np.asarray(real_field)
     real_dtype = real_dtype_from_array(field)
     field = field.astype(real_dtype, copy=True)
     if weights is None:
         weights = np.ones_like(field, dtype=real_dtype)
-    weights = np.asarray(weights, dtype=real_dtype)
-    if mean_center or unitless:
-        if field_mean is None:
-            field_mean = np.sum(weights * field) / np.sum(weights)
-        else:
-            field_mean = np.asarray(field_mean, dtype=real_dtype)
     else:
-        return real_field
+        weights = np.asarray(weights, dtype=real_dtype)
+    if field_mean is None:
+        field_mean = np.sum(weights * field) / np.sum(weights)
+    else:
+        field_mean = np.asarray(field_mean, dtype=real_dtype)
     if mean_center:
         field -= field_mean
     if unitless:
@@ -175,13 +175,15 @@ def get_vec_mode(vecarr):
     mode: np.ndarray
         The mode of the vectors.
     """
-    result = np.sqrt(
-        np.sum(
-            (np.meshgrid(*([(vec) ** 2 for vec in vecarr]), indexing="ij")),
-            0,
-        )
-    )
-    return result
+    ndim = len(vecarr)
+    sq_sum = None
+    for i, vec in enumerate(vecarr):
+        v2 = np.asarray(vec) ** 2
+        shape = [1] * ndim
+        shape[i] = v2.shape[0]
+        v2_nd = v2.reshape(shape)
+        sq_sum = v2_nd if sq_sum is None else (sq_sum + v2_nd)
+    return np.sqrt(sq_sum)
 
 
 def rfft_mode_multiplicity(box_ndim, exclude_dc=True):
@@ -674,38 +676,95 @@ def bin_3d_to_1d(
         The number of modes in each bin.
     """
     if not vectorize:
-        ps3d = np.array(ps3d)[None, ...]
+        ps3d_arr = np.asarray(ps3d)[None, ...]
+    else:
+        ps3d_arr = np.asarray(ps3d)
     if weights is None:
-        weights = np.ones_like(ps3d[0])
-    ps3d = np.array(ps3d).reshape(len(ps3d), -1)
-    kfield = np.array(kfield).ravel()
-    weights = np.array(weights).ravel()
+        weights_arr = np.ones(ps3d_arr.shape[1:], dtype=float).ravel()
+    else:
+        weights_arr = np.asarray(weights, dtype=float).ravel()
+    n_real = len(ps3d_arr)
+    ps3d_flat = ps3d_arr.reshape(n_real, -1)
+    kfield_flat = np.asarray(kfield, dtype=float).ravel()
+    edges = np.asarray(k1dedges, dtype=float)
+    n_bins = max(int(edges.size) - 1, 0)
 
-    indx = (kfield[:, None] >= k1dedges[None, :-1]) * (
-        kfield[:, None] < k1dedges[None, 1:]
+    if n_bins > 0 and np.all(np.diff(edges) >= 0):
+        idx = np.searchsorted(edges, kfield_flat, side="right") - 1
+        valid = (idx >= 0) & (idx < n_bins)
+        idx_v = idx[valid]
+        w_v = weights_arr[valid]
+        k_v = kfield_flat[valid]
+        w_sum = np.bincount(idx_v, weights=w_v, minlength=n_bins).astype(float)
+        k_sum = np.bincount(idx_v, weights=k_v * w_v, minlength=n_bins).astype(float)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            k1deff = k_sum / w_sum
+        nmodes = np.bincount(idx[valid & (weights_arr > 0)], minlength=n_bins)
+
+        ps_v = ps3d_flat[:, valid]
+        is_cpx = np.iscomplexobj(ps_v)
+        out_dtype = np.result_type(ps_v.dtype, np.complex128) if is_cpx else float
+        ps1d = np.empty((n_real, n_bins), dtype=out_dtype)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            for r in range(n_real):
+                pw = ps_v[r] * w_v
+                if is_cpx:
+                    num = np.bincount(
+                        idx_v, weights=pw.real, minlength=n_bins
+                    ) + 1j * np.bincount(idx_v, weights=pw.imag, minlength=n_bins)
+                else:
+                    num = np.bincount(idx_v, weights=pw, minlength=n_bins)
+                ps1d[r] = num / w_sum
+
+        if error is True:
+            w_v2 = w_v * w_v
+            w_sum2 = w_sum * w_sum
+            ps1derr = np.empty((n_real, n_bins), dtype=out_dtype)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                for r in range(n_real):
+                    diff2 = (ps_v[r] - ps1d[r, idx_v]) ** 2 * w_v2
+                    if is_cpx:
+                        num_e = np.bincount(
+                            idx_v, weights=diff2.real, minlength=n_bins
+                        ) + 1j * np.bincount(
+                            idx_v, weights=diff2.imag, minlength=n_bins
+                        )
+                    else:
+                        num_e = np.bincount(idx_v, weights=diff2, minlength=n_bins)
+                    ps1derr[r] = np.sqrt(num_e / w_sum2)
+            if not vectorize:
+                ps1derr = ps1derr[0]
+        if not vectorize:
+            ps1d = ps1d[0]
+        if error is True:
+            return ps1d, ps1derr, k1deff, nmodes
+        return ps1d, k1deff, nmodes
+
+    indx = (kfield_flat[:, None] >= edges[None, :-1]) * (
+        kfield_flat[:, None] < edges[None, 1:]
     )
     with np.errstate(divide="ignore", invalid="ignore"):
         ps1d = np.sum(
-            ps3d[:, :, None] * indx[None, :, :] * weights[None, :, None], 1
-        ) / np.sum(indx[None, :, :] * weights[None, :, None], 1)
-        k1deff = np.sum(kfield[:, None] * indx * weights[:, None], 0) / np.sum(
-            indx * weights[:, None], 0
+            ps3d_flat[:, :, None] * indx[None, :, :] * weights_arr[None, :, None], 1
+        ) / np.sum(indx[None, :, :] * weights_arr[None, :, None], 1)
+        k1deff = np.sum(kfield_flat[:, None] * indx * weights_arr[:, None], 0) / np.sum(
+            indx * weights_arr[:, None], 0
         )
     if error is True:
         with np.errstate(divide="ignore", invalid="ignore"):
             ps1derr = np.sqrt(
                 np.sum(
-                    (ps3d[:, :, None] - ps1d[:, None, :]) ** 2
-                    * (indx[None, :, :] * weights[None, :, None]) ** 2,
+                    (ps3d_flat[:, :, None] - ps1d[:, None, :]) ** 2
+                    * (indx[None, :, :] * weights_arr[None, :, None]) ** 2,
                     1,
                 )
-                / np.sum((indx[None, :, :] * weights[None, :, None]), 1) ** 2
+                / np.sum((indx[None, :, :] * weights_arr[None, :, None]), 1) ** 2
             )
         if not vectorize:
             ps1derr = ps1derr[0]
     if not vectorize:
         ps1d = ps1d[0]
-    nmodes = np.sum(indx * (weights[:, None] > 0), 0)
+    nmodes = np.sum(indx * (weights_arr[:, None] > 0), 0)
 
     if error is True:
         return ps1d, ps1derr, k1deff, nmodes
