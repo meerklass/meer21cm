@@ -170,8 +170,11 @@ class FieldPowerSpectrum(Specification):
         parallel). ``'firstpoint'`` / ``'endpoint'`` are local Yamamoto
         (Hand et al. / pypower). ``'midpoint'`` is reserved.
     los_observer : array_like, optional
-        Observer position in the same Cartesian frame as :attr:`x_vec`
-        (Mpc). Local LOS uses :math:`\\hat n(x)=(x+x_{\\mathrm{obs}})/|\\ldots|`.
+        Box-origin offset :math:`\mathbf{x}_{\mathrm{obs}}` (Mpc) added to
+        box coordinates :attr:`x_vec` to form the observer-to-voxel vector
+        :math:`\mathbf{x} + \mathbf{x}_{\mathrm{obs}}` (i.e. the box origin in
+        the observer-at-origin frame, so the observer sits at
+        :math:`-\mathbf{x}_{\mathrm{obs}}` in the box frame).
         Defaults to :attr:`box_origin` when present.
     _skip_specification : bool, default False
         If ``True``, do not call :class:`~meer21cm.dataanalysis.Specification`
@@ -205,7 +208,7 @@ class FieldPowerSpectrum(Specification):
             self._precision = True
         # los must be set before box_len / box_ndim: PowerSpectrum setters may
         # sync model k-modes and read k_para / mu_mode.
-        self.los: str = self._validate_los(los)
+        self._los: str = self._validate_los(los)
         self._los_observer: NDArray[np.floating] | None = (
             None if los_observer is None else np.asarray(los_observer, dtype=float)
         )
@@ -231,8 +234,8 @@ class FieldPowerSpectrum(Specification):
         self._field_2_R2 = None
         self.field_1 = field_1
         self.field_2 = field_2
-        self.weights_1: ArrayLike | None = weights_1
-        self.weights_2: ArrayLike | None = weights_2
+        self._weights_grid_1: ArrayLike | None = weights_1
+        self._weights_grid_2: ArrayLike | None = weights_2
         self.box_len = np.array(box_len)
         self.box_ndim = np.array(np.asarray(field_1).shape)
         self.mean_center_1 = mean_center_1
@@ -273,9 +276,52 @@ class FieldPowerSpectrum(Specification):
             )
 
     @property
+    def los(self) -> str:
+        """Line-of-sight convention: ``'global'``, ``'firstpoint'``, ``'endpoint'``, or ``'midpoint'``."""
+        return self._los
+
+    @los.setter
+    def los(self, value: LOSMode | str) -> None:
+        self._los = str(value).lower()
+        if hasattr(self, "_data_multipoles"):
+            self._data_multipoles = None
+        if hasattr(self, "_model_multipoles"):
+            self._model_multipoles = None
+        if hasattr(self, "_model_multipoles_unscaled"):
+            self._model_multipoles_unscaled = None
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def weights_1(self) -> ArrayLike | None:
+        """Grid-space estimator weights for tracer 1 (aliased to ``weights_grid_1``)."""
+        return getattr(self, "_weights_grid_1", None)
+
+    @weights_1.setter
+    def weights_1(self, value: ArrayLike | None) -> None:
+        self._weights_grid_1 = value
+        self._drop_tracer_cache(1, "weights_1")
+        if "tracer_1_dep_attr" in dir(self):
+            self.clean_cache(self.tracer_1_dep_attr)
+
+    @property
+    def weights_2(self) -> ArrayLike | None:
+        """Grid-space estimator weights for tracer 2 (aliased to ``weights_grid_2``)."""
+        return getattr(self, "_weights_grid_2", None)
+
+    @weights_2.setter
+    def weights_2(self, value: ArrayLike | None) -> None:
+        self._weights_grid_2 = value
+        self._drop_tracer_cache(2, "weights_2")
+        if "tracer_2_dep_attr" in dir(self):
+            self.clean_cache(self.tracer_2_dep_attr)
+
+    @property
     def los_observer(self) -> NDArray[np.floating] | None:
         """
-        Observer position (Mpc) for local LOS, or ``None``.
+        Box-origin offset :math:`\\mathbf{x}_{\\mathrm{obs}}` (Mpc) for local
+        LOS :math:`\\hat n(\\mathbf x)=(\\mathbf x+\\mathbf x_{\\mathrm{obs}})/|\\ldots|`,
+        or ``None``.
 
         Explicit ``los_observer`` wins; otherwise :attr:`box_origin` is used
         when present.
@@ -291,6 +337,14 @@ class FieldPowerSpectrum(Specification):
     def los_observer(self, value: ArrayLike | None) -> None:
         self._los_observer = None if value is None else np.asarray(value, dtype=float)
         self._invalidate_los_xhat()
+        if hasattr(self, "_data_multipoles"):
+            self._data_multipoles = None
+        if hasattr(self, "_model_multipoles"):
+            self._model_multipoles = None
+        if hasattr(self, "_model_multipoles_unscaled"):
+            self._model_multipoles_unscaled = None
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
 
     def _invalidate_los_xhat(self) -> None:
         """Drop cached per-voxel :math:`\\hat n(x)`."""
@@ -483,6 +537,9 @@ class FieldPowerSpectrum(Specification):
         -------
         None
         """
+        cache_attr = f"_fourier_field_{tracer}"
+        if hasattr(self, cache_attr):
+            setattr(self, cache_attr, None)
         name = f"field_{tracer}_dep_attr"
         if name in dir(self):
             logger.debug(
@@ -1194,7 +1251,13 @@ class FieldPowerSpectrum(Specification):
         for m in range(-ell, ell + 1):
             ylm = get_real_Ylm(ell, m)
             f_lm = np.fft.rfftn(delta_w * ylm(*xhat), norm="forward")
-            a_ell = a_ell + ylm(*khat) * f_lm
+            yk = np.array(
+                np.broadcast_to(np.asarray(ylm(*khat), dtype=float), f0.shape),
+                dtype=float,
+                copy=True,
+            )
+            yk[0, 0, 0] = 0.0
+            a_ell = a_ell + yk * f_lm
         prod = a_ell * np.conj(f0)
         # Odd multipoles are hermitian-antisymmetric → imaginary 3D cube.
         part = np.imag(prod) if (ell % 2) else np.real(prod)

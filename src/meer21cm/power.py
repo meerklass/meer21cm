@@ -505,6 +505,12 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
     @box_len.setter
     def box_len(self, value):
         self._box_len = value
+        if hasattr(self, "_invalidate_los_xhat"):
+            self._invalidate_los_xhat()
+        if hasattr(self, "_cached_khat"):
+            self._cached_khat = None
+        if hasattr(self, "_window_k_in"):
+            self._window_k_in = None
         if "box_dep_attr" in dir(self):
             logger.debug(
                 f"cleaning cache of {self.box_dep_attr} due to resetting box_len"
@@ -523,6 +529,12 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
     @box_ndim.setter
     def box_ndim(self, value):
         self._box_ndim = value
+        if hasattr(self, "_invalidate_los_xhat"):
+            self._invalidate_los_xhat()
+        if hasattr(self, "_cached_khat"):
+            self._cached_khat = None
+        if hasattr(self, "_window_k_in"):
+            self._window_k_in = None
         if "box_dep_attr" in dir(self):
             logger.debug(
                 f"cleaning cache of {self.box_dep_attr} due to resetting box_ndim"

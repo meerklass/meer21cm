@@ -908,3 +908,296 @@ def test_multipole_window_which_auto2_and_cross():
 
     with pytest.raises(ValueError, match="window_which"):
         MultipolePowerSpectrum(field_1=f1, box_len=box_len, window_which="invalid")
+
+
+def test_from_power_spectrum_default_global_and_lightcone_attrs():
+    """from_power_spectrum works on default global PowerSpectrum and preserves W_HI/w_HI/sampling_resol."""
+    from meer21cm.multipole import SmoothWindowEstimator
+    from meer21cm.power import PowerSpectrum
+
+    box_ndim = (8, 8, 8)
+    box_len = np.array([160.0, 160.0, 160.0])
+    rng = np.random.default_rng(5)
+    ps = PowerSpectrum(
+        field_1=rng.normal(size=box_ndim),
+        box_len=box_len,
+        weights_grid_1=_cic_blob(box_ndim),
+        k1dbins=np.linspace(0.04, 0.14, 4),
+        sampling_resol=[4.0, 4.0, 5.0],
+        include_beam=[False, False],
+        include_sky_sampling=[False, False],
+    )
+    ps._box_origin = np.array([0.0, 0.0, 500.0])
+    ps.W_HI = np.ones((4, 4, 2), dtype=bool)
+    ps.w_HI = np.full((4, 4, 2), 2.5, dtype=float)
+    assert ps.los == "global"
+
+    # Default conversion switches 'global' -> 'endpoint', copies W_HI/w_HI/sampling_resol,
+    # keeps dynamic los_observer linked to box_origin, and runs run_window_matrix() cleanly
+    mps = MultipolePowerSpectrum.from_power_spectrum(ps, window_ells=(0, 2), n_k_in=6)
+    assert mps.los == "endpoint"
+    assert mps._los_observer is None
+    np.testing.assert_allclose(mps.los_observer, ps._box_origin)
+    mps.box_origin = np.array([0.0, 0.0, 800.0])
+    np.testing.assert_allclose(mps.los_observer, np.array([0.0, 0.0, 800.0]))
+    np.testing.assert_allclose(mps.W_HI, ps.W_HI)
+    np.testing.assert_allclose(mps.w_HI, ps.w_HI)
+    np.testing.assert_allclose(mps.sampling_resol, [4.0, 4.0, 5.0])
+    assert mps.has_resol is True
+    assert mps._window_stale is False
+    mat = mps.run_window_matrix()
+    assert mat.ells_out == (0, 2)
+    assert mat.ells_in == (0, 2, 4)
+    assert mat.matrix.shape == (2 * 3, 3 * mat.k_in.size)
+
+    # SmoothWindowEstimator.from_power_spectrum also upgrades default global los -> endpoint
+    swe = SmoothWindowEstimator.from_power_spectrum(ps, ells=(0, 2))
+    assert swe.los == "endpoint"
+
+    # field_1 / field_2 / box_len overrides work without TypeError
+    f1_new = np.ones((6, 6, 6))
+    f2_new = np.full((6, 6, 6), 2.0)
+    mps_ov = MultipolePowerSpectrum.from_power_spectrum(
+        ps,
+        field_1=f1_new,
+        field_2=f2_new,
+        box_len=[120.0, 120.0, 120.0],
+        weights_grid_1=np.ones((6, 6, 6)),
+    )
+    assert tuple(mps_ov.box_ndim) == (6, 6, 6)
+    np.testing.assert_allclose(mps_ov.box_len, [120.0, 120.0, 120.0])
+    np.testing.assert_allclose(mps_ov.field_2, f2_new)
+
+
+def test_model_multipoles_live_amplitude_and_mcmc_no_window_stale(caplog):
+    """MCMC parameter changes refresh model_multipoles WITHOUT staling window_matrix."""
+    box_ndim = (8, 8, 8)
+    box_len = (160.0, 160.0, 160.0)
+    rng = np.random.default_rng(13)
+    w1 = _cic_blob(box_ndim)
+    w2 = 0.5 + 0.5 * w1
+    mps = MultipolePowerSpectrum(
+        field_1=rng.normal(size=box_ndim),
+        field_2=rng.normal(size=box_ndim),
+        box_len=box_len,
+        weights_grid_1=w1,
+        weights_grid_2=w2,
+        tracer_bias_1=1.2,
+        tracer_bias_2=1.8,
+        mean_amp_1=2.0,
+        mean_amp_2=3.0,
+        cross_coeff=0.9,
+        los="endpoint",
+        los_observer=_FAR_OBS,
+        kaiser_rsd=True,
+        window="mesh",
+        window_which="cross",
+        window_ells=(0, 2),
+        n_k_in=6,
+    )
+    mps = _configure_bins(mps, k_hi=0.14)
+    mps.run_window_matrix()
+    mps.run_model_power_3d()
+    assert mps._window_stale is False
+    assert mps._model_power_3d_stale is False
+
+    # Base model
+    m0 = mps.model_multipoles
+    unscaled_id = id(mps._model_multipoles_unscaled)
+
+    # 1. Live mean_amp_1 & mean_amp_2 scaling: instant (same unscaled cache), no window stale
+    mps.mean_amp_1 = 4.0
+    m1 = mps.model_multipoles
+    assert mps._window_stale is False
+    assert id(mps._model_multipoles_unscaled) == unscaled_id
+    np.testing.assert_allclose(m1["P_ell"][0], 2.0 * m0["P_ell"][0], rtol=1e-12)
+    np.testing.assert_allclose(m1["P_ell"][2], 2.0 * m0["P_ell"][2], rtol=1e-12)
+
+    mps.mean_amp_2 = 6.0
+    m2 = mps.model_multipoles
+    assert mps._window_stale is False
+    assert id(mps._model_multipoles_unscaled) == unscaled_id
+    np.testing.assert_allclose(m2["P_ell"][0], 4.0 * m0["P_ell"][0], rtol=1e-12)
+    assert mps._model_power_3d_stale is True
+
+    # 3D cube reader emits stale warning after theory change
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="meer21cm.multipole"):
+        _ = mps.model_multipole_power_3d(0)
+    assert "stale" in caplog.text.lower()
+
+    # 2. Live omega_hi via string mean_amp_1='average_hi_temp'
+    mps.mean_amp_1 = "average_hi_temp"
+    t1 = float(mps.average_hi_temp)
+    m_hi_1 = mps.model_multipoles
+    mps.omega_hi = 2.0 * np.asarray(mps.omega_hi, dtype=float)
+    t2 = float(mps.average_hi_temp)
+    m_hi_2 = mps.model_multipoles
+    assert mps._window_stale is False
+    np.testing.assert_allclose(
+        m_hi_2["P_ell"][0], (t2 / t1) * m_hi_1["P_ell"][0], rtol=1e-12
+    )
+
+    # 3. tracer_bias_2, cross_coeff, sigma_v_2, theory_nmu update model WITHOUT staling W
+    mps.mean_amp_1 = 1.0
+    mps.mean_amp_2 = 1.0
+    base_cross = mps.model_multipoles["P_ell"][0].copy()
+    mps.tracer_bias_2 = 3.5
+    assert mps._window_stale is False
+    assert not np.allclose(mps.model_multipoles["P_ell"][0], base_cross)
+
+    c1 = mps.model_multipoles["P_ell"][0].copy()
+    mps.cross_coeff = 0.5
+    assert mps._window_stale is False
+    assert not np.allclose(mps.model_multipoles["P_ell"][0], c1)
+
+    c2 = mps.model_multipoles["P_ell"][0].copy()
+    mps.sigma_v_2 = 300.0
+    assert mps._window_stale is False
+    assert not np.allclose(mps.model_multipoles["P_ell"][0], c2)
+
+    mps.theory_nmu = 32
+    assert mps._window_stale is False
+    assert mps._model_multipoles_unscaled is None
+    _ = mps.model_multipoles
+
+
+def test_multipole_full_window_invalidation_matrix():
+    """Every window-affecting attribute flags _window_stale; n_k_in/k1dbins clear _window_k_in."""
+    box_ndim = (8, 8, 8)
+    box_len = (160.0, 160.0, 160.0)
+    w = _cic_blob(box_ndim)
+    mps = MultipolePowerSpectrum(
+        field_1=np.ones(box_ndim),
+        field_2=np.ones(box_ndim),
+        box_len=box_len,
+        weights_grid_1=w,
+        weights_grid_2=w,
+        los="endpoint",
+        los_observer=_FAR_OBS,
+        kaiser_rsd=True,
+        window="mesh",
+        window_ells=(0, 2),
+        n_k_in=6,
+    )
+    mps = _configure_bins(mps, k_hi=0.14)
+    mps.W_HI = np.ones((4, 4, 2), dtype=bool)
+    mps.w_HI = np.ones((4, 4, 2), dtype=float)
+    mat = mps.run_window_matrix()
+
+    mutations = [
+        ("weights_1", 1.1 * w),
+        ("weights_2", 1.2 * w),
+        ("weights_field_1", 0.9 * np.ones(box_ndim)),
+        ("weights_field_2", 0.8 * np.ones(box_ndim)),
+        ("k1dbins", np.linspace(0.04, 0.14, 4)),
+        ("k1dweights", np.ones_like(mps.k_mode)),
+        ("los", "firstpoint"),
+        ("los_observer", np.array([0.0, 0.0, 500.0])),
+        ("box_origin", np.array([0.0, 0.0, 400.0])),
+        ("grid_scheme", "cic"),
+        ("flat_sky", True),
+        ("kaiser_rsd", False),
+        ("has_resol", True),
+        ("wide_angle", True),
+        ("n_k_in", 8),
+        ("window_ells", (0, 2, 4)),
+        ("window_kind", "smooth"),
+        ("window_which", "auto_2"),
+        ("window_taper_axes", (2,)),
+        ("window_deconvolve_mas", False),
+        ("beam_n_mu", 6),
+        ("beam_n_phi", 2),
+        ("beam_at_theory_mode", False),
+        ("beam_diag_correction", False),
+        ("beam_diag_as_ratio", True),
+        ("beam_at_output_mode", True),
+        ("beam_ylm", True),
+        ("beam_ylm_lmax", 4),
+        ("w_HI", np.full((4, 4, 2), 2.0)),
+        ("W_HI", np.ones((4, 4, 2), dtype=bool)),
+    ]
+    for attr, val in mutations:
+        mps.set_window_matrix(mat)
+        assert mps._window_stale is False
+        setattr(mps, attr, val)
+        assert (
+            mps._window_stale is True
+        ), f"Mutating {attr!r} failed to flag _window_stale"
+
+    # Changing n_k_in clears _window_k_in and rebuild produces new k_in size
+    mps_rebuild = _make_mps(window_ells=(0,), kaiser_rsd=False, n_k_in=4)
+    mps_rebuild.run_window_matrix()
+    k_in_before = mps_rebuild.k_in.size
+    mps_rebuild.n_k_in = 16
+    assert mps_rebuild._window_k_in is None
+    mps_rebuild.run_window_matrix()
+    assert mps_rebuild.k_in.size > k_in_before
+
+
+def test_cross_auto2_no_deconv_and_smooth_window_which():
+    """No-deconv cross/auto_2 preserve tracer-2 weights and smooth window respects window_which."""
+    box_ndim = (8, 8, 8)
+    box_len = (160.0, 160.0, 160.0)
+    rng = np.random.default_rng(31)
+    g = [np.linspace(-1.0, 1.0, n) for n in box_ndim]
+    X, Y, Z = np.meshgrid(*g, indexing="ij")
+    w1 = np.exp(-1.5 * (X**2 + Y**2 + Z**2))
+    w2 = np.exp(-2.0 * ((X - 0.3) ** 2 + (Y + 0.2) ** 2 + Z**2))
+    pix = rng.uniform(20.0, 140.0, size=(24, 3))
+
+    # 1. MAS-out with window_deconvolve_mas=False: cross preserves weights_2, auto_2 uses w2
+    mps_c = MultipolePowerSpectrum(
+        field_1=np.ones(box_ndim),
+        field_2=np.ones(box_ndim),
+        box_len=box_len,
+        weights_grid_1=w1,
+        weights_grid_2=w2,
+        los="endpoint",
+        los_observer=_FAR_OBS,
+        kaiser_rsd=False,
+        window="mesh",
+        window_which="cross",
+        window_ells=(0, 2),
+        grid_scheme="cic",
+        window_deconvolve_mas=False,
+        n_k_in=6,
+    )
+    mps_c._pix_coor_in_cartesian = pix
+    mps_c.box_origin = np.zeros(3)
+    mps_c = _configure_bins(mps_c, k_hi=0.14)
+    kw_c = mps_c._mesh_operator_kwargs()
+    assert kw_c["weights_2"] is not None
+    np.testing.assert_allclose(kw_c["weights_2"], w2)
+
+    mps_c.window_which = "auto_2"
+    kw_2 = mps_c._mesh_operator_kwargs()
+    np.testing.assert_allclose(kw_2["weights"], w2)
+    assert kw_2["weights_2"] is None
+
+    # 2. Smooth window respects auto_1, auto_2, and cross
+    mps_s = MultipolePowerSpectrum(
+        field_1=np.ones(box_ndim),
+        field_2=np.ones(box_ndim),
+        box_len=box_len,
+        weights_grid_1=w1,
+        weights_grid_2=w2,
+        tracer_bias_1=1.2,
+        tracer_bias_2=2.0,
+        los="endpoint",
+        los_observer=_FAR_OBS,
+        kaiser_rsd=True,
+        window="smooth",
+        window_which="auto_1",
+        window_ells=(0, 2),
+        n_k_in=12,
+    )
+    mps_s = _configure_bins(mps_s, k_hi=0.14)
+    m_a1 = mps_s.run_window_matrix().matrix.copy()
+    mps_s.window_which = "auto_2"
+    m_a2 = mps_s.run_window_matrix().matrix.copy()
+    mps_s.window_which = "cross"
+    m_cr = mps_s.run_window_matrix().matrix.copy()
+    assert not np.allclose(m_a1, m_a2)
+    assert not np.allclose(m_a1, m_cr)
+    assert mps_s.model_multipoles is not None

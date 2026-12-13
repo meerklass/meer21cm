@@ -509,3 +509,85 @@ def test_yamamoto_far_observer_lpp_kaiser_matches_global(density):
     p0_scale = float(np.nanmax(np.abs(meas_e.P_ell[0])))
     for ell in (1, 3):
         assert float(np.nanmax(np.abs(meas_e.P_ell[ell]))) < 1e-4 * p0_scale
+
+
+def test_box_resize_invalidates_los_xhat_and_khat():
+    """Mutating box_len or box_ndim invalidates cached los_xhat and _cached_khat."""
+    from meer21cm.power import PowerSpectrum
+
+    rng = np.random.default_rng(7)
+    field = rng.normal(size=(8, 8, 8))
+    obs = np.array([0.0, 0.0, 500.0])
+
+    # Standalone FieldPowerSpectrum
+    fps = FieldPowerSpectrum(
+        field,
+        [100.0, 100.0, 100.0],
+        los="endpoint",
+        los_observer=obs,
+        _skip_specification=True,
+    )
+    xhat_1 = fps.los_xhat
+    khat_1 = fps._khat()
+    fps.box_len = np.array([200.0, 100.0, 100.0])
+    assert fps._los_xhat_cache is None
+    assert fps._cached_khat is None
+    xhat_2 = fps.los_xhat
+    khat_2 = fps._khat()
+    assert not np.allclose(xhat_1[0], xhat_2[0])
+    assert not np.allclose(khat_1[0], khat_2[0])
+
+    # Combined PowerSpectrum (uses _FieldModelGlueMixin setters)
+    ps = PowerSpectrum(
+        field_1=field,
+        box_len=[100.0, 100.0, 100.0],
+        los="endpoint",
+        los_observer=obs,
+        include_beam=[False, False],
+        include_sky_sampling=[False, False],
+    )
+    ps_xhat_1 = ps.los_xhat
+    ps_khat_1 = ps._khat()
+    ps.box_len = np.array([200.0, 100.0, 100.0])
+    assert ps._los_xhat_cache is None
+    assert ps._cached_khat is None
+    assert not np.allclose(ps_xhat_1[0], ps.los_xhat[0])
+    assert not np.allclose(ps_khat_1[0], ps._khat()[0])
+    ps.box_ndim = np.array([6, 6, 6])
+    assert ps._los_xhat_cache is None
+    assert ps._cached_khat is None
+
+
+def test_standalone_field_power_spectrum_weights_invalidation_and_dc_mode():
+    """Standalone FieldPowerSpectrum invalidates FFTs on weights_1/2 changes and zeroes DC ell>0."""
+    rng = np.random.default_rng(11)
+    shape = (8, 8, 8)
+    f1 = rng.normal(size=shape) + 2.0
+    f2 = rng.normal(size=shape) + 1.5
+    w_a = rng.uniform(0.5, 1.5, size=shape)
+    w_b = rng.uniform(0.2, 2.0, size=shape)
+
+    fps = FieldPowerSpectrum(
+        f1,
+        [120.0, 120.0, 120.0],
+        weights_1=w_a,
+        field_2=f2,
+        weights_2=w_a,
+        los="endpoint",
+        los_observer=(0.0, 0.0, 600.0),
+        _skip_specification=True,
+    )
+    ff1_a = fps.fourier_field_1.copy()
+    ff2_a = fps.fourier_field_2.copy()
+
+    fps.weights_1 = w_b
+    assert fps._fourier_field_1 is None
+    assert not np.allclose(fps.fourier_field_1, ff1_a)
+    fps.weights_2 = w_b
+    assert fps._fourier_field_2 is None
+    assert not np.allclose(fps.fourier_field_2, ff2_a)
+
+    # DC mode (0,0,0) for ell > 0 must be identically zero (matches window.py)
+    for ell in (1, 2, 3, 4):
+        p3d = fps.multipole_power_3d(ell, which="cross")
+        assert float(p3d[0, 0, 0]) == 0.0

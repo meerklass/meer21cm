@@ -1700,7 +1700,9 @@ def map_sampling_shot_diagonal(
             raise ValueError("mode_scale must match the rFFT grid shape")
         n_in = len(k_in_np)
         T = np.zeros((n_in, len(lags)), dtype=np.complex128)
-        z_edge = (nzg[0, 0] == 0) | (nzg[0, 0] == Nzr - 1)  # (Nzr,) edge mask
+        z_edge = (nzg[0, 0] == 0) | (
+            (Nz % 2 == 0) & (nzg[0, 0] == Nzr - 1)
+        )  # (Nzr,) edge mask
         for j in range(n_in):
             shell = (k_mode >= shell_edges[j]) & (k_mode < shell_edges[j + 1])
             if not shell.any():
@@ -1730,7 +1732,7 @@ def map_sampling_shot_diagonal(
         nxg, nyg, nzg, nzf = _mode_index_grids(ps)
         Nx, Ny, Nzr = nxg.shape
         Nz = int(nzf.size)
-        z_edge = (nzg[0, 0] == 0) | (nzg[0, 0] == Nzr - 1)
+        z_edge = (nzg[0, 0] == 0) | ((Nz % 2 == 0) & (nzg[0, 0] == Nzr - 1))
         pth = np.asarray(ps.auto_power_matter_model_r, dtype=float).ravel().copy()
         pth[0] = 0.0  # DC excluded, matching exact_window_models
         pth = pth * ms
@@ -2727,7 +2729,7 @@ def _mas_out_kernel_kwargs(
         kernel = np.asarray(raw_comb, dtype=float)
     if weights_2 is not None:
         kernel_2 = np.asarray(weights_2, dtype=float)
-    elif deconvolve_mas and renorm_weights_2 is not None:
+    elif renorm_weights_2 is not None:
         kernel_2 = np.asarray(renorm_weights_2, dtype=float)
     else:
         kernel_2 = None
@@ -2915,6 +2917,8 @@ def tapered_theory_beam_kernels(
     k_in: ArrayLike,
     *,
     renorm_weights: ArrayLike,
+    renorm_weights_2: ArrayLike | None = None,
+    weights_2: ArrayLike | None = None,
     mas: str = "cic",
     taper_axes: Sequence[int] = (),
     ells: Sequence[int] = (0, 2, 4),
@@ -2999,6 +3003,8 @@ def tapered_theory_beam_kernels(
         ps,
         k_in,
         renorm_weights=renorm_weights,
+        renorm_weights_2=renorm_weights_2,
+        weights_2=weights_2,
         ells=ells,
         mode_scale=samp,
         beam_at_theory_mode=True,

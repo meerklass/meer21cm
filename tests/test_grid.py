@@ -498,3 +498,60 @@ def test_grid_data_to_field_nonuniform_weights_and_interlacing():
     assert np.isclose(
         ratio_il, w_cic2, rtol=2e-2
     ), f"interlaced plane-wave ratio {ratio_il:.5f} != W_CIC^2 {w_cic2:.5f}"
+
+    # Gibbs roundoff guard: field_1 must be finite, zero where weights_1 == 0,
+    # bounded inside the physical footprint, and preserve exact field_1 * weights_1
+    assert np.all(np.isfinite(fi1))
+    assert np.all(fi1[ps_il1.weights_1 == 0.0] == 0.0)
+    in_support = ps_il1.weights_1 > 0.1 * float(np.max(ps_il1.weights_1))
+    assert float(np.max(np.abs(fi1[in_support]))) < 2.0 * float(
+        np.max(np.abs(delta_flat))
+    )
+    assert float(np.max(np.abs(fi1 * ps_il1.weights_1))) < 2.0 * float(
+        np.max(np.abs(m_ref))
+    )
+
+
+def test_multipole_grid_data_to_field_preserves_window_flags():
+    """MultipolePowerSpectrum.grid_data_to_field keeps legacy 3D flags False and stales window."""
+    from meer21cm.multipole import MultipolePowerSpectrum
+    from meer21cm.util import redshift_to_freq
+
+    nu = np.linspace(redshift_to_freq(0.60), redshift_to_freq(0.45), 16)
+    mps = MultipolePowerSpectrum(
+        nu=nu,
+        ra_range=(145.0, 155.0),
+        dec_range=(-4.0, 4.0),
+        hp_nside=32,
+        downres_factor_transverse=2.5,
+        downres_factor_radial=2.5,
+        box_buffkick=60.0,
+        grid_scheme="cic",
+        flat_sky=False,
+        precision=True,
+        window_ells=(0, 2),
+        n_k_in=6,
+    )
+    mps.get_enclosing_box()
+    mps.data = np.ones_like(mps.W_HI, dtype=float)
+    mps.w_HI = mps.W_HI.astype(float)
+    mps.k1dbins = np.linspace(0.03, 0.12, 4)
+
+    # First gridding + window build
+    mps.grid_data_to_field()
+    assert list(mps.include_beam) == [False, False]
+    assert list(mps.include_sky_sampling) == [False, False]
+    assert list(mps.compensate) == [False, False]
+
+    mps.run_window_matrix()
+    _ = mps.data_multipoles
+    assert mps._window_stale is False
+    assert mps._data_multipoles is not None
+
+    # Re-gridding preserves False flags, clears data_multipoles, and marks window stale
+    mps.grid_data_to_field()
+    assert list(mps.include_beam) == [False, False]
+    assert list(mps.include_sky_sampling) == [False, False]
+    assert list(mps.compensate) == [False, False]
+    assert mps._data_multipoles is None
+    assert mps._window_stale is True

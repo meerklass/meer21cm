@@ -825,6 +825,7 @@ class ModelPowerSpectrum(CosmologyCalculator):
         ells: Sequence[int] = (0, 2, 4),
         nmu: int = 64,
         which: str = "auto_1",
+        include_mean_amp: bool = True,
     ) -> dict[str, Any]:
         r"""
         Continuous spherical multipoles at ``k_in``.
@@ -839,7 +840,7 @@ class ModelPowerSpectrum(CosmologyCalculator):
             \mathcal{L}_\ell(\mu)
 
         using Gauss–Legendre quadrature (``nmu`` nodes). ``P(k,\mu)`` comes
-        from :meth:`power_kmu_on_grid` (noobs + mean amplitude; no beam /
+        from :meth:`power_kmu_on_grid` (noobs + optional mean amplitude; no beam /
         sampling / MAS).
 
         If this object has ``los='global'``, a :class:`UserWarning` notes that
@@ -851,7 +852,7 @@ class ModelPowerSpectrum(CosmologyCalculator):
         k_in_np = np.asarray(k_in, dtype=float)
         mu_nodes, mu_w = np.polynomial.legendre.leggauss(int(nmu))
         power = self.power_kmu_on_grid(
-            k_in_np, mu_nodes, which=which, include_mean_amp=True
+            k_in_np, mu_nodes, which=which, include_mean_amp=include_mean_amp
         )
 
         P_ell: dict[int, NDArray[np.floating]] = {}

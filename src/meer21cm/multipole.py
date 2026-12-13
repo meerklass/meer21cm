@@ -116,6 +116,10 @@ _MODEL_CUBES_NOT_BUILT = (
     "3D model cubes have not been built. Call run_model_power_3d() or "
     "get_arg_list_for_model_cubes() then accumulate_model_cubes()."
 )
+_MODEL_CUBES_STALE = (
+    "Cached 3D model cubes are stale (theory, beam, or survey settings changed). "
+    "Call run_model_power_3d() to rebuild."
+)
 _MESH_KAISER_NO_CUBES = (
     "window='mesh' with kaiser_rsd=True: W @ P0 has no Kaiser quadrupole. "
     "Call run_model_power_3d() and read model_multipoles (bins those cubes) "
@@ -248,6 +252,7 @@ class WindowedMultipoleModel(ModelPowerSpectrum):
         ells: Sequence[int] | None = None,
         nmu: int = 64,
         which: str = "auto_1",
+        include_mean_amp: bool = True,
     ) -> dict[str, Any]:
         """
         Continuous multipoles; defaults ``ells`` to :attr:`window_ells`.
@@ -256,7 +261,13 @@ class WindowedMultipoleModel(ModelPowerSpectrum):
         """
         if ells is None:
             ells = self.window_ells
-        return super().get_theory_multipoles_kmu(k_in, ells=ells, nmu=nmu, which=which)
+        return super().get_theory_multipoles_kmu(
+            k_in,
+            ells=ells,
+            nmu=nmu,
+            which=which,
+            include_mean_amp=include_mean_amp,
+        )
 
     def get_model_multipoles(
         self,
@@ -265,6 +276,7 @@ class WindowedMultipoleModel(ModelPowerSpectrum):
         ells: Sequence[int] | None = None,
         nmu: int = 64,
         apply_window: bool = True,
+        include_mean_amp: bool = True,
     ) -> dict[str, Any]:
         """
         Theory multipoles, optionally convolved with the window matrix.
@@ -317,7 +329,11 @@ class WindowedMultipoleModel(ModelPowerSpectrum):
         if apply_window and self._window_matrix_obj is not None:
             ells_theory = self._window_matrix_obj.ells_in
         raw = self.get_theory_multipoles_kmu(
-            k_in, ells=ells_theory, nmu=nmu, which=which
+            k_in,
+            ells=ells_theory,
+            nmu=nmu,
+            which=which,
+            include_mean_amp=include_mean_amp,
         )
         if apply_window and self.window_matrix is not None:
             if self._window_matrix_obj is not None:
@@ -563,7 +579,9 @@ class SmoothWindowEstimator:
             kw = np.asarray(k1dbins_window, dtype=float).copy()
             kw[0] = max(float(kw[0]), k_fund)
             k1dbins_window = kw
-        kwargs.setdefault("los", getattr(ps, "los", "endpoint"))
+        if "los" not in kwargs:
+            ps_los = str(getattr(ps, "los", "endpoint")).lower()
+            kwargs["los"] = "endpoint" if ps_los == "global" else ps_los
         if "los_observer" not in kwargs:
             los_observer = getattr(ps, "los_observer", None)
             if los_observer is None:
@@ -923,7 +941,11 @@ class MultipolePowerSpectrum(
         Line of sight for :meth:`~meer21cm.estimator.FieldPowerSpectrum.measure_multipoles`.
         Local Yamamoto is ``'endpoint'`` / ``'firstpoint'``.
     los_observer : array_like, optional
-        Observer position in Mpc.  Defaults to :attr:`box_origin`.
+        Box-origin offset :math:`\mathbf{x}_{\mathrm{obs}}` (Mpc) in the
+        observer-at-origin frame, so each voxel at box offset
+        :math:`\mathbf{x}` has local LOS
+        :math:`\hat{n}(\mathbf{x}) \propto \mathbf{x} + \mathbf{x}_{\mathrm{obs}}`.
+        Defaults to :attr:`box_origin`.
     window : {'mesh', 'smooth'}, default 'mesh'
         ``'mesh'`` is the lightcone FFT window.  ``'smooth'`` is the
         Hankel / Wigner matrix (Kaiser :math:`P_\ell` in).
@@ -1072,6 +1094,17 @@ class MultipolePowerSpectrum(
             include_sky_sampling = [False, False]
         if compensate is None:
             compensate = [False, False]
+        self._window_k_in: NDArray[np.floating] | None = None
+        self._window_stale = False
+        self._model_power_3d_stale = False
+        self._data_multipoles = None
+        self._model_multipoles = None
+        self._model_multipoles_unscaled = None
+        self._model_power_3d = None
+        self._has_resol = False
+        self._window_ells_in = (
+            None if window_ells_in is None else tuple(int(e) for e in window_ells_in)
+        )
         WindowedMultipoleModel.__init__(
             self,
             kmode=kmode,
@@ -1155,33 +1188,62 @@ class MultipolePowerSpectrum(
         self._beam_at_output_mode = bool(beam_at_output_mode)
         self._beam_ylm = bool(beam_ylm)
         self._beam_ylm_lmax = int(beam_ylm_lmax)
-        self.theory_nmu = int(theory_nmu)
-        self.n_k_in = int(n_k_in)
+        self._theory_nmu = int(theory_nmu)
+        self._n_k_in = int(n_k_in)
         self._window_taper_axes = tuple(int(a) for a in window_taper_axes)
         self._window_deconvolve_mas = bool(window_deconvolve_mas)
-        self._window_ells_in = (
-            None if window_ells_in is None else tuple(int(e) for e in window_ells_in)
-        )
-        self.wide_angle = bool(wide_angle)
-        self._window_k_in: NDArray[np.floating] | None = None
+        self._wide_angle = bool(wide_angle)
+        self._window_k_in = None
         self._window_stale = False
+        self._model_power_3d_stale = False
         self._data_multipoles = None
         self._model_multipoles = None
+        self._model_multipoles_unscaled = None
         self._model_power_3d = None
 
     def clean_cache(self, attr):
-        """Flag the window matrix stale instead of wiping it."""
+        """Flag window matrix and 3D cubes stale instead of wiping them."""
         names = list(attr)
         kept = []
         hit_window = False
+        hit_model = False
         for name in names:
             if name in self._window_cache_names or name == "_window_matrix":
                 hit_window = True
             else:
+                if name == "_model_multipoles":
+                    hit_model = True
                 kept.append(name)
-        if hit_window and getattr(self, "_window_matrix_obj", None) is not None:
-            self._window_stale = True
+        if hit_window:
+            if (
+                getattr(self, "_window_matrix_obj", None) is not None
+                or getattr(self, "_window_matrix_raw", None) is not None
+            ):
+                self._window_stale = True
+            if getattr(self, "_model_power_3d", None) is not None:
+                self._model_power_3d_stale = True
+        if hit_model:
+            self._model_multipoles_unscaled = None
+            if getattr(self, "_model_power_3d", None) is not None:
+                self._model_power_3d_stale = True
         super().clean_cache(kept)
+
+    def set_window_matrix(
+        self, window_matrix: DiscreteShellWindowMatrix | ArrayLike
+    ) -> None:
+        """Attach a discrete-shell window matrix and reset stale/model caches."""
+        if isinstance(window_matrix, DiscreteShellWindowMatrix):
+            self._window_matrix_obj = window_matrix
+            self._window_matrix_raw = None
+            self._window_ells = tuple(int(e) for e in window_matrix.ells_out)
+            self._window_k_in = np.asarray(window_matrix.k_in, dtype=float)
+        else:
+            self._window_matrix_obj = None
+            self._window_matrix_raw = np.asarray(window_matrix, dtype=float)
+            self._window_k_in = None
+        self._window_stale = False
+        self._model_multipoles = None
+        self._model_multipoles_unscaled = None
 
     def _warn_window_status(self) -> None:
         """Warn if the window matrix is missing or stale; do not rebuild it."""
@@ -1209,6 +1271,9 @@ class MultipolePowerSpectrum(
         if kind not in ("mesh", "smooth"):
             raise ValueError("window must be 'mesh' or 'smooth'")
         self._window_kind = kind
+        self._window_k_in = None
+        self._model_multipoles = None
+        self._model_multipoles_unscaled = None
         if "window_dep_attr" in dir(self):
             self.clean_cache(self.window_dep_attr)
 
@@ -1224,6 +1289,17 @@ class MultipolePowerSpectrum(
             self.clean_cache(self.window_dep_attr)
 
     @property
+    def beam_n_phi(self) -> int:
+        """Number of azimuthal groups for the theory-mode beam kernel."""
+        return self._beam_n_phi
+
+    @beam_n_phi.setter
+    def beam_n_phi(self, value: int) -> None:
+        self._beam_n_phi = int(value)
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
     def beam_at_theory_mode(self) -> bool:
         """If True, attach the dish beam at the theory mode :math:`\\mathbf q`."""
         return self._beam_at_theory_mode
@@ -1231,6 +1307,17 @@ class MultipolePowerSpectrum(
     @beam_at_theory_mode.setter
     def beam_at_theory_mode(self, value: bool) -> None:
         self._beam_at_theory_mode = bool(value)
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def beam_diag_correction(self) -> bool:
+        """If True, apply the :math:`\\kappa=0` diagonal beam correction."""
+        return self._beam_diag_correction
+
+    @beam_diag_correction.setter
+    def beam_diag_correction(self, value: bool) -> None:
+        self._beam_diag_correction = bool(value)
         if "window_dep_attr" in dir(self):
             self.clean_cache(self.window_dep_attr)
 
@@ -1253,6 +1340,28 @@ class MultipolePowerSpectrum(
     @beam_at_output_mode.setter
     def beam_at_output_mode(self, value: bool) -> None:
         self._beam_at_output_mode = bool(value)
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def beam_ylm(self) -> bool:
+        """If True, use :math:`Y_{LM}` grouping for the theory-mode beam."""
+        return self._beam_ylm
+
+    @beam_ylm.setter
+    def beam_ylm(self, value: bool) -> None:
+        self._beam_ylm = bool(value)
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def beam_ylm_lmax(self) -> int:
+        """Maximum even :math:`L` for :math:`Y_{LM}` beam grouping."""
+        return self._beam_ylm_lmax
+
+    @beam_ylm_lmax.setter
+    def beam_ylm_lmax(self, value: int) -> None:
+        self._beam_ylm_lmax = int(value)
         if "window_dep_attr" in dir(self):
             self.clean_cache(self.window_dep_attr)
 
@@ -1280,6 +1389,7 @@ class MultipolePowerSpectrum(
         self._window_which = which_s
         self._data_multipoles = None
         self._model_multipoles = None
+        self._model_multipoles_unscaled = None
         if "window_dep_attr" in dir(self):
             self.clean_cache(self.window_dep_attr)
 
@@ -1293,6 +1403,236 @@ class MultipolePowerSpectrum(
         self._window_deconvolve_mas = bool(value)
         if "window_dep_attr" in dir(self):
             self.clean_cache(self.window_dep_attr)
+
+    @property
+    def window_ells(self) -> tuple[int, ...]:
+        """Output multipole orders for :attr:`window_matrix`, data, and 3D model cubes."""
+        return self._window_ells
+
+    @window_ells.setter
+    def window_ells(self, value: Sequence[int]) -> None:
+        self._window_ells = tuple(int(e) for e in value)
+        self._data_multipoles = None
+        self._model_multipoles = None
+        self._model_multipoles_unscaled = None
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def wide_angle(self) -> bool:
+        """If True, include :math:`O(1/d)` wide-angle odd-pole resummation."""
+        return self._wide_angle
+
+    @wide_angle.setter
+    def wide_angle(self, value: bool) -> None:
+        self._wide_angle = bool(value)
+        self._model_multipoles = None
+        self._model_multipoles_unscaled = None
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def n_k_in(self) -> int:
+        """Number of fine theory :math:`|k|` nodes for the window matrix."""
+        return self._n_k_in
+
+    @n_k_in.setter
+    def n_k_in(self, value: int) -> None:
+        self._n_k_in = int(value)
+        self._window_k_in = None
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def theory_nmu(self) -> int:
+        """Gauss–Legendre node count for continuous :math:`P_\\ell(k_{\\mathrm{in}})`."""
+        return self._theory_nmu
+
+    @theory_nmu.setter
+    def theory_nmu(self, value: int) -> None:
+        self._theory_nmu = int(value)
+        self._model_multipoles = None
+        self._model_multipoles_unscaled = None
+        if getattr(self, "_model_power_3d", None) is not None:
+            self._model_power_3d_stale = True
+
+    @property
+    def k1dbins(self):
+        """1D :math:`|k|` bin edges in Mpc\\ :sup:`-1`."""
+        return self._k1dbins
+
+    @k1dbins.setter
+    def k1dbins(self, value) -> None:
+        self._k1dbins = value
+        self._data_multipoles = None
+        self._model_multipoles = None
+        self._model_multipoles_unscaled = None
+        self._window_k_in = None
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def k1dweights(self):
+        """Optional 3D Fourier-mode weights for 1D binning."""
+        return self._k1dweights
+
+    @k1dweights.setter
+    def k1dweights(self, value) -> None:
+        self._k1dweights = value
+        self._data_multipoles = None
+        self._model_multipoles = None
+        self._model_multipoles_unscaled = None
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def weights_grid_1(self):
+        """Grid-level weights of tracer 1 (aliased to :attr:`weights_1`)."""
+        return getattr(self, "_weights_grid_1", None)
+
+    @weights_grid_1.setter
+    def weights_grid_1(self, value) -> None:
+        FieldPowerSpectrum.weights_1.fset(self, value)
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    weights_1 = weights_grid_1
+
+    @property
+    def weights_grid_2(self):
+        """Grid-level weights of tracer 2 (aliased to :attr:`weights_2`)."""
+        return getattr(self, "_weights_grid_2", None)
+
+    @weights_grid_2.setter
+    def weights_grid_2(self, value) -> None:
+        FieldPowerSpectrum.weights_2.fset(self, value)
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    weights_2 = weights_grid_2
+
+    @property
+    def weights_field_1(self):
+        """Field-level weights of tracer 1."""
+        return getattr(self, "_weights_field_1", None)
+
+    @weights_field_1.setter
+    def weights_field_1(self, value) -> None:
+        ModelPowerSpectrum.weights_field_1.fset(self, value)
+        self._data_multipoles = None
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def weights_field_2(self):
+        """Field-level weights of tracer 2."""
+        return getattr(self, "_weights_field_2", None)
+
+    @weights_field_2.setter
+    def weights_field_2(self, value) -> None:
+        ModelPowerSpectrum.weights_field_2.fset(self, value)
+        self._data_multipoles = None
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def grid_scheme(self):
+        """Mass-assignment scheme (``'nnb'``, ``'cic'``, ``'tsc'``, or ``'pcs'``)."""
+        return self._grid_scheme
+
+    @grid_scheme.setter
+    def grid_scheme(self, value) -> None:
+        _FieldModelGlueMixin.grid_scheme.fset(self, value)
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def kaiser_rsd(self):
+        """Whether linear Kaiser RSD is included in theory and default ``window_ells_in``."""
+        return self._kaiser_rsd
+
+    @kaiser_rsd.setter
+    def kaiser_rsd(self, value) -> None:
+        ModelPowerSpectrum.kaiser_rsd.fset(self, value)
+        if getattr(self, "_window_ells_in", None) is None and "window_dep_attr" in dir(
+            self
+        ):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def has_resol(self) -> bool:
+        """Whether map-sampling resolution transfer is enabled."""
+        return self._has_resol
+
+    @has_resol.setter
+    def has_resol(self, value: bool) -> None:
+        self._has_resol = bool(value)
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    @property
+    def weights_map_pixel(self):
+        """Per-pixel map weights ``w_HI``."""
+        return self._weights_map_pixel
+
+    @weights_map_pixel.setter
+    def weights_map_pixel(self, value) -> None:
+        super(ModelPowerSpectrum, self.__class__).weights_map_pixel.fset(self, value)
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    w_HI = weights_map_pixel
+
+    @property
+    def map_has_sampling(self):
+        """Binary map sampling mask ``W_HI``."""
+        return self._map_has_sampling
+
+    @map_has_sampling.setter
+    def map_has_sampling(self, value) -> None:
+        super(ModelPowerSpectrum, self.__class__).map_has_sampling.fset(self, value)
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+
+    W_HI = map_has_sampling
+
+    @property
+    def mean_amp_1(self):
+        """Mean amplitude of tracer 1 (float or attribute name)."""
+        return self._mean_amp_1
+
+    @mean_amp_1.setter
+    def mean_amp_1(self, value) -> None:
+        self._mean_amp_1 = value
+        if getattr(self, "_model_power_3d", None) is not None:
+            self._model_power_3d_stale = True
+
+    @property
+    def mean_amp_2(self):
+        """Mean amplitude of tracer 2 (float or attribute name)."""
+        return self._mean_amp_2
+
+    @mean_amp_2.setter
+    def mean_amp_2(self, value) -> None:
+        self._mean_amp_2 = value
+        if getattr(self, "_model_power_3d", None) is not None:
+            self._model_power_3d_stale = True
+
+    def grid_data_to_field(self, *args: Any, **kwargs: Any):
+        """Grid map data to ``field_1`` while preserving window-only model flags."""
+        saved_beam = list(self.include_beam)
+        saved_sky = list(self.include_sky_sampling)
+        saved_comp = list(self.compensate)
+        try:
+            res = super().grid_data_to_field(*args, **kwargs)
+        finally:
+            self.include_beam = saved_beam
+            self.include_sky_sampling = saved_sky
+            self.compensate = saved_comp
+        self._data_multipoles = None
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
+        return res
 
     @property
     @tagging("box", "field_1", "field_2")
@@ -1324,16 +1664,29 @@ class MultipolePowerSpectrum(
         if "window_dep_attr" in dir(self):
             self.clean_cache(self.window_dep_attr)
 
+    def _model_amp_scale(self, which: str) -> float:
+        """Live mean-amplitude scaling factor for ``auto_1``, ``auto_2``, or ``cross``."""
+        which_s = str(which).lower()
+        if which_s == "auto_1":
+            return self.mean_amp_value(1) ** 2
+        if which_s == "auto_2":
+            return self.mean_amp_value(2) ** 2
+        if which_s == "cross":
+            return self.mean_amp_value(1) * self.mean_amp_value(2)
+        raise ValueError("which must be 'auto_1', 'auto_2', or 'cross'")
+
     @property
-    @tagging("cosmo_model", "nu", "kmode", "mumode", "tracer_1", "rsd")
+    @tagging("cosmo_model", "nu", "tracer_1", "tracer_2", "cross_coeff", "rsd")
     def model_multipoles(self) -> dict[str, Any] | None:
         r"""
         Windowed theory multipoles from the current ``power_kmu``.
 
         Evaluates ``W @ P_\ell(k_{\mathrm{in}})`` whenever :meth:`run_window_matrix`
         has been run (for both ``window='mesh'`` and ``window='smooth'``, with or
-        without ``kaiser_rsd``).  Falls back to binning :meth:`run_model_power_3d`
-        cubes when cubes were built without a window matrix.
+        without ``kaiser_rsd``), scaling on the fly by ``mean_amp_1`` /
+        ``mean_amp_2`` (mirroring :attr:`~meer21cm.model.ModelPowerSpectrum.auto_power_tracer_1_model`).
+        Falls back to binning :meth:`run_model_power_3d` cubes when cubes were
+        built without a window matrix.
 
         Returns
         -------
@@ -1351,16 +1704,32 @@ class MultipolePowerSpectrum(
         self._warn_window_status()
         if self._window_matrix_obj is None and self._window_matrix_raw is None:
             return None
-        if self._model_multipoles is None:
-            self._model_multipoles = self.get_model_multipoles(
+        if self._model_multipoles_unscaled is None:
+            self._model_multipoles_unscaled = self.get_model_multipoles(
                 which=self.window_which,
                 nmu=self.theory_nmu,
                 apply_window=True,
+                include_mean_amp=False,
             )
-        return self._model_multipoles
+        base = self._model_multipoles_unscaled
+        amp_scale = self._model_amp_scale(self.window_which)
+        out = dict(base)
+        out["P_ell"] = {
+            int(ell): np.asarray(val, dtype=float) * amp_scale
+            for ell, val in base["P_ell"].items()
+        }
+        if "P_ell_unconvolved" in base and base["P_ell_unconvolved"] is not None:
+            out["P_ell_unconvolved"] = {
+                int(ell): np.asarray(val, dtype=float) * amp_scale
+                for ell, val in base["P_ell_unconvolved"].items()
+            }
+        self._model_multipoles = out
+        return out
 
     def _bin_model_power_3d(self) -> dict[str, Any]:
         """Bin cached 3D model cubes with the estimator ``k1dbins`` / weights."""
+        if getattr(self, "_model_power_3d_stale", False):
+            logger.warning(_MODEL_CUBES_STALE)
         p_ell: dict[int, NDArray[np.floating]] = {}
         k_eff = nmodes = None
         for ell in self.window_ells:
@@ -1581,6 +1950,8 @@ class MultipolePowerSpectrum(
                 self,
                 k_in,
                 renorm_weights=w_ren_1,
+                renorm_weights_2=w_ren_2,
+                weights_2=w_ren_2,
                 mas="cic",
                 taper_axes=self._window_taper_axes,
                 ells=ells,
@@ -1632,6 +2003,7 @@ class MultipolePowerSpectrum(
                 and not use_beam_out
             )
             particle_mass = None if use_deconv else self._mas_particle_mass()
+            raw_comb = w_ren_1 if (which == "auto_2" and not use_deconv) else None
             kw = _mas_out_kernel_kwargs(
                 self,
                 k_in,
@@ -1640,6 +2012,7 @@ class MultipolePowerSpectrum(
                 ells=ells,
                 mode_scale=mode_scale,
                 particle_mass=particle_mass,
+                raw_comb=raw_comb,
                 deconvolve_mas=use_deconv,
                 beam_at_theory_mode=use_beam_th,
                 beam_at_output_mode=use_beam_out,
@@ -1677,18 +2050,31 @@ class MultipolePowerSpectrum(
         k1dbins_window = propose_k1dbins_window(
             k1dbins_out, k_min=k_fund, n=int(n_window_bins)
         )
-        w_hi = self._effective_weights_for_tracer(1)
-        return SmoothWindowEstimator.from_power_spectrum(
-            self,
+        which = self.window_which
+        swe_kwargs: dict[str, Any] = dict(
             ells=self.window_ells,
-            weights_hi=w_hi,
             weights_grid_1=None,
+            weights_grid_2=None,
             k1dbins_window=k1dbins_window,
             k1dbins_out=k1dbins_out,
             los=self.los,
             los_observer=getattr(self, "los_observer", None),
             wide_angle=self.wide_angle,
         )
+        if which == "auto_1":
+            swe_kwargs["tracer"] = "hi"
+            swe_kwargs["weights_hi"] = self._effective_weights_for_tracer(1)
+        elif which == "auto_2":
+            swe_kwargs["tracer"] = "hi"
+            swe_kwargs["weights_hi"] = self._effective_weights_for_tracer(2)
+        else:
+            w_1 = self._effective_weights_for_tracer(1)
+            w_2 = self._effective_weights_for_tracer(2)
+            swe_kwargs["tracer"] = "cross"
+            swe_kwargs["weights_hi"] = w_1
+            swe_kwargs["selection_mask"] = np.ones_like(w_2, dtype=float)
+            swe_kwargs["dndz_box"] = w_2
+        return SmoothWindowEstimator.from_power_spectrum(self, **swe_kwargs)
 
     def _fill_window_columns(self, columns=None) -> DiscreteShellWindowMatrix:
         """Build (a chunk of) the mesh or smooth window matrix."""
@@ -1806,7 +2192,9 @@ class MultipolePowerSpectrum(
         """
         acc = self._fill_model_cubes(columns=columns)
         self._model_power_3d = acc
+        self._model_power_3d_stale = False
         self._model_multipoles = None
+        self._model_multipoles_unscaled = None
         return acc
 
     def model_multipole_power_3d(self, ell: int) -> NDArray[np.floating] | None:
@@ -1830,6 +2218,8 @@ class MultipolePowerSpectrum(
         if self._model_power_3d is None:
             logger.warning(_MODEL_CUBES_NOT_BUILT)
             return None
+        if getattr(self, "_model_power_3d_stale", False):
+            logger.warning(_MODEL_CUBES_STALE)
         return np.asarray(self._model_power_3d[int(ell)], dtype=float)
 
     def _list_mesh_columns(self):
@@ -1995,7 +2385,9 @@ class MultipolePowerSpectrum(
         """
         acc = sum_mesh_window_cubes(list(results))
         self._model_power_3d = acc
+        self._model_power_3d_stale = False
         self._model_multipoles = None
+        self._model_multipoles_unscaled = None
         return acc
 
     @classmethod
@@ -2051,6 +2443,7 @@ class MultipolePowerSpectrum(
             "batch_number",
             "mean_amp_1",
             "mean_amp_2",
+            "sampling_resol",
             "sigma_v_1",
             "sigma_v_2",
             "sigma_z_1",
@@ -2086,18 +2479,37 @@ class MultipolePowerSpectrum(
                     if isinstance(omega_hi_raw, np.ndarray)
                     else omega_hi_raw
                 )
+        field_1_override = "field_1" in kwargs
+        field_1_val = kwargs.pop("field_1", ps.field_1)
+        field_2_val = kwargs.pop("field_2", getattr(ps, "field_2", None))
+        box_len_val = kwargs.pop("box_len", ps.box_len)
         k1dbins_val = kwargs.pop("k1dbins", getattr(ps, "k1dbins", None))
         k1dweights_val = kwargs.pop("k1dweights", getattr(ps, "k1dweights", None))
+        if "los" in kwargs:
+            los_val = kwargs.pop("los")
+        else:
+            ps_los = str(getattr(ps, "los", "endpoint")).lower()
+            if ps_los == "global":
+                logger.info(
+                    "Source object has los='global'; defaulting "
+                    "MultipolePowerSpectrum.los to 'endpoint'."
+                )
+                los_val = "endpoint"
+            else:
+                los_val = ps_los
+        los_observer_val = kwargs.pop(
+            "los_observer", getattr(ps, "_los_observer", None)
+        )
         obj = cls(
-            field_1=ps.field_1,
-            box_len=ps.box_len,
+            field_1=field_1_val,
+            box_len=box_len_val,
             weights_field_1=weights_field_1,
             weights_grid_1=weights_grid_1,
             mean_center_1=kwargs.pop(
                 "mean_center_1", getattr(ps, "mean_center_1", False)
             ),
             unitless_1=kwargs.pop("unitless_1", getattr(ps, "unitless_1", False)),
-            field_2=getattr(ps, "field_2", None),
+            field_2=field_2_val,
             weights_field_2=weights_field_2,
             weights_grid_2=weights_grid_2,
             mean_center_2=kwargs.pop(
@@ -2120,12 +2532,13 @@ class MultipolePowerSpectrum(
                 "num_particle_per_pixel", getattr(ps, "num_particle_per_pixel", 1)
             ),
             k1dweights=k1dweights_val,
-            los=kwargs.pop("los", getattr(ps, "los", "endpoint")),
-            los_observer=kwargs.pop("los_observer", getattr(ps, "los_observer", None)),
+            los=los_val,
+            los_observer=los_observer_val,
             **spec,
             **kwargs,
         )
-        obj.box_ndim = ps.box_ndim
+        if not field_1_override:
+            obj.box_ndim = ps.box_ndim
         for name in (
             "downres_factor_transverse",
             "downres_factor_radial",
@@ -2141,8 +2554,10 @@ class MultipolePowerSpectrum(
             "_box_origin",
             "_box_voxel_redshift",
             "_rot_mat_sky_to_box",
-            "_W_HI",
-            "_w_HI",
+            "_map_has_sampling",
+            "_weights_map_pixel",
+            "_data",
+            "_counts",
         ):
             val = getattr(ps, name, None)
             if val is not None:
@@ -2167,6 +2582,7 @@ class MultipolePowerSpectrum(
                     obj, f"field_{idx}_alpha", getattr(ps, f"field_{idx}_alpha", 0.0)
                 )
                 setattr(obj, f"field_{idx}_has_random", True)
+        obj._window_stale = False
         return obj
 
 

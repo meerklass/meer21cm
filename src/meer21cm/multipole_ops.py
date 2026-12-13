@@ -526,7 +526,9 @@ def beam_cell_sigma_perp(ps):
     Per-cell comoving beam width :math:`\sigma_{\perp,b}` and LOS.
 
     The channel is assigned by **true comoving distance**
-    :math:`\chi_b=|\mathbf x_b-\mathbf x_{\mathrm{obs}}|`, not by the box
+    :math:`\chi_b=|\mathbf x_b+\mathbf x_{\mathrm{obs}}|` (where
+    ``x_b`` is in the box frame and ``x_obs = box_origin`` is the box corner
+    in the observer-at-origin frame), not by the box
     :math:`z` coordinate: on a curved sky :math:`\sigma_\perp` is constant
     on observer-centred *spheres*, and a box :math:`z` slab of the 06
     footprint spans a factor :math:`\sim 2` in :math:`\chi`.

@@ -2136,3 +2136,58 @@ def test_mas_out_deconvolve_mas_cross_weights_2():
     p1_fp = mat_fp.matrix[n_out : 2 * n_out, :]
     assert float(np.max(np.abs(p1_ep))) > 1e-3
     assert not np.allclose(p1_ep, p1_fp)
+
+
+def test_map_sampling_shot_diagonal_odd_nz_matches_full_fft():
+    """map_sampling_shot_diagonal handles odd Nz without dropping the top rFFT kz plane."""
+    from meer21cm.window import map_sampling_shot_diagonal
+
+    ndim = (7, 7, 7)  # odd Nz: top rFFT plane nzg == 3 has a conjugate partner -3!
+    blen = np.array([140.0, 140.0, 140.0], dtype=float)
+    rng = np.random.default_rng(42)
+    w = np.ones(ndim, dtype=float)
+    n_cell = 40
+    pix = rng.uniform(25.0, 115.0, size=(n_cell, 3))
+    map_m2 = np.ones(n_cell, dtype=float)
+
+    fps = FieldPowerSpectrum(
+        np.zeros(ndim),
+        blen,
+        weights_1=w,
+        los="endpoint",
+        los_observer=np.array([0.0, 0.0, 500.0]),
+        _skip_specification=True,
+    )
+    fps.pix_coor_in_box = pix
+    fps.grid_scheme = (
+        "nnb"  # pure zero lag (0,0,0) -> sum over modes equals mode multiplicity
+    )
+    fps.k1dbins = np.linspace(0.04, 0.16, 4)
+    kw = np.ones_like(fps.k_mode, dtype=float)
+    kw[0, 0, 0] = 0.0
+    fps.k1dweights = kw
+    rfft_shape = (ndim[0], ndim[1], ndim[2] // 2 + 1)
+    fps.auto_power_matter_model_r = np.ones(rfft_shape, dtype=float)
+
+    # For odd Nz=7, top rFFT plane nz_top=3 is NOT Nyquist (it has conjugate partner -3),
+    # so placing unit power on (0, 0, nz_top) must give the exact same multiplicity (2)
+    # as placing unit power on interior plane (0, 0, 1)!
+    nz_top = ndim[2] // 2
+    ms_top = np.zeros(rfft_shape, dtype=float)
+    ms_top[0, 0, nz_top] = 1.0
+    ms_int = np.zeros(rfft_shape, dtype=float)
+    ms_int[0, 0, 1] = 1.0
+    k_in = np.array([0.05, 0.5])
+
+    r_top = map_sampling_shot_diagonal(
+        fps, weights=w, mode_scale=ms_top, map_m2=map_m2, k_in=k_in
+    )
+    r_int = map_sampling_shot_diagonal(
+        fps, weights=w, mode_scale=ms_int, map_m2=map_m2, k_in=k_in
+    )
+    assert np.all(np.isfinite(r_top["full"]))
+    assert float(np.max(np.abs(r_top["full"]))) > 0.0
+    np.testing.assert_allclose(r_top["full"], r_int["full"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        r_top["cols"].sum(axis=0), r_int["cols"].sum(axis=0), rtol=1e-12, atol=1e-12
+    )

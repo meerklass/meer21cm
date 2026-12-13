@@ -794,6 +794,12 @@ class LightconeGriddingMixin:
         """
         return self._num_particle_per_pixel
 
+    def _invalidate_box_geometry_caches(self):
+        if hasattr(self, "_invalidate_los_xhat"):
+            self._invalidate_los_xhat()
+        if hasattr(self, "_cached_khat"):
+            self._cached_khat = None
+
     @num_particle_per_pixel.setter
     def num_particle_per_pixel(self, value):
         self._num_particle_per_pixel = int(value)
@@ -806,6 +812,7 @@ class LightconeGriddingMixin:
         )
         for attr in init_attr:
             setattr(self, attr, None)
+        self._invalidate_box_geometry_caches()
 
     @property
     def interlace_shift(self):
@@ -844,6 +851,7 @@ class LightconeGriddingMixin:
         )
         for attr in init_attr:
             setattr(self, attr, None)
+        self._invalidate_box_geometry_caches()
 
     @property
     def downres_factor_radial(self):
@@ -869,6 +877,7 @@ class LightconeGriddingMixin:
         )
         for attr in init_attr:
             setattr(self, attr, None)
+        self._invalidate_box_geometry_caches()
 
     @property
     def counts_in_box(self):
@@ -901,6 +910,9 @@ class LightconeGriddingMixin:
         logger.debug(f"cleaning cache of {init_attr} due to resetting flat_sky")
         for attr in init_attr:
             setattr(self, attr, None)
+        self._invalidate_box_geometry_caches()
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
 
     @property
     def flat_sky_padding(self):
@@ -924,6 +936,7 @@ class LightconeGriddingMixin:
         logger.debug(f"cleaning cache of {init_attr} due to resetting flat_sky_padding")
         for attr in init_attr:
             setattr(self, attr, None)
+        self._invalidate_box_geometry_caches()
 
     @property
     def box_origin(self):
@@ -937,8 +950,11 @@ class LightconeGriddingMixin:
     @box_origin.setter
     def box_origin(self, value):
         self._box_origin = np.array(value)
-        if hasattr(self, "_invalidate_los_xhat"):
-            self._invalidate_los_xhat()
+        self._invalidate_box_geometry_caches()
+        if hasattr(self, "_data_multipoles"):
+            self._data_multipoles = None
+        if "window_dep_attr" in dir(self):
+            self.clean_cache(self.window_dep_attr)
 
     @property
     def rot_mat_sky_to_box(self):
@@ -1062,6 +1078,7 @@ class LightconeGriddingMixin:
                 _z_len,
             ]
         )
+        self._invalidate_box_geometry_caches()
         self._rot_mat_sky_to_box = np.linalg.inv(rot_back)
         # random sample
         num_p = self.num_particle_per_pixel
@@ -1228,7 +1245,7 @@ class LightconeGriddingMixin:
             hi_weights_sum = np.zeros(shape, dtype=self.real_dtype)
             pixel_counts_sum = np.zeros(shape, dtype=self.real_dtype)
             self.field_1 = hi_map_rg
-            self.weights_1 = pixel_counts_sum.astype(float)
+            self.weights_1 = hi_weights_sum.astype(float)
             self.unitless_1 = False
             include_beam = np.array(self.include_beam)
             include_beam[0] = True
@@ -1270,6 +1287,12 @@ class LightconeGriddingMixin:
                 pixel_counts_sum_s += pixel_counts_is
         if do_interlace:
             real_dtype = real_dtype_from_array(self.data)
+            raw_w_max = float(
+                max(
+                    np.max(np.abs(hi_weights_sum)),
+                    np.max(np.abs(hi_weights_sum_s)),
+                )
+            )
             map_weighted_sum = np.asarray(
                 interlace_two_fields(map_weighted_sum, map_weighted_sum_s, shift),
                 dtype=real_dtype,
@@ -1282,6 +1305,16 @@ class LightconeGriddingMixin:
                 interlace_two_fields(pixel_counts_sum, pixel_counts_sum_s, shift),
                 dtype=real_dtype,
             )
+            # Zero FFT Gibbs roundoff (~1e-16) outside the physical footprint so
+            # dividing map_weighted_sum / hi_weights_sum cannot create blowup spikes.
+            w_eps = 1e-12 * raw_w_max if raw_w_max > 0.0 else 0.0
+            if w_eps > 0.0:
+                hi_weights_sum = np.where(
+                    np.abs(hi_weights_sum) > w_eps, hi_weights_sum, 0.0
+                ).astype(real_dtype, copy=False)
+                map_weighted_sum = np.where(
+                    np.abs(hi_weights_sum) > w_eps, map_weighted_sum, 0.0
+                ).astype(real_dtype, copy=False)
         with np.errstate(divide="ignore", invalid="ignore"):
             hi_map_rg = np.where(
                 hi_weights_sum != 0,
