@@ -1563,20 +1563,6 @@ def _mode_index_grids(ps) -> tuple[NDArray, NDArray, NDArray, NDArray]:
     return nxg, nyg, nzg, nzf
 
 
-def _lag_phases(nxg, nyg, nzg, lags, nz_full) -> NDArray[np.complexfloating]:
-    """e^{-2pi i d.n/N} on the rFFT grid for every lag.
-
-    The z-mode indices run over the rFFT half-grid but the phase denominator
-    is the FULL z length ``nz_full`` (the FFT lattice is periodic in Nz)."""
-    Nx, Ny, Nzr = nxg.shape
-    out = np.empty((len(lags), Nx, Ny, Nzr), dtype=np.complex64)
-    for i, (dx, dy, dz) in enumerate(lags):
-        out[i] = np.exp(
-            -2.0j * np.pi * (dx * nxg / Nx + dy * nyg / Ny + dz * nzg / nz_full)
-        ).astype(np.complex64, copy=False)
-    return out
-
-
 def _bin_lag_phases(
     ps, lags, bin_idx, valid, k1dweights, w_bin
 ) -> NDArray[np.complexfloating]:
@@ -1585,15 +1571,67 @@ def _bin_lag_phases(
     Nx, Ny, Nzr = nxg.shape
     Nz = int(nzf.size)
     n_out = len(w_bin)
-    C = np.zeros((n_out, len(lags)), dtype=np.complex128)
+    lags_arr = np.asarray(lags)
+    C = np.zeros((n_out, len(lags_arr)), dtype=np.complex128)
+    denom = np.where(np.isfinite(w_bin) & (w_bin > 0), w_bin, 1.0)
+    k1dw = np.asarray(k1dweights, dtype=float)
+    if (
+        len(lags_arr) > 0
+        and np.all(lags_arr == np.round(lags_arr))
+        and n_out <= len(lags_arr)
+    ):
+        lags_i = np.rint(lags_arr).astype(int)
+        dx_mod = lags_i[:, 0] % Nx
+        dy_mod = lags_i[:, 1] % Ny
+        unique_dz, dz_inv = np.unique(lags_i[:, 2], return_inverse=True)
+        nzg_1d = nzg[0, 0]
+        e_z = np.exp(-2.0j * np.pi * unique_dz[:, None] * nzg_1d[None, :] / Nz)
+        w_grid = np.empty(Nx * Ny * Nzr, dtype=float)
+        n_dz = len(unique_dz)
+        for i_bin in range(n_out):
+            mask = valid & (bin_idx == i_bin)
+            if not mask.any():
+                continue
+            w_grid.fill(0.0)
+            w_grid[mask] = k1dw[mask]
+            B = (w_grid.reshape(Nx * Ny, Nzr) @ e_z.T).reshape(Nx, Ny, n_dz)
+            F = np.fft.fft2(B, axes=(0, 1))
+            C[i_bin] = F[dx_mod, dy_mod, dz_inv] / denom[i_bin]
+        return C
     bin_valid = bin_idx[valid]
-    for i_d, (dx, dy, dz) in enumerate(lags):
+    for i_d, (dx, dy, dz) in enumerate(lags_arr):
         ph = np.exp(-2.0j * np.pi * (dx * nxg / Nx + dy * nyg / Ny + dz * nzg / Nz))
-        wph = np.asarray(k1dweights, dtype=float) * ph.ravel()
+        wph = k1dw * ph.ravel()
         summed = np.zeros(n_out, dtype=np.complex128)
         np.add.at(summed, bin_valid, wph[valid])
-        C[:, i_d] = summed / np.where(np.isfinite(w_bin) & (w_bin > 0), w_bin, 1.0)
+        C[:, i_d] = summed / denom
     return C
+
+
+def _prepare_even_z_lag_evaluator(ps, lags):
+    """Precompute 2D-FFT contraction factors for full-grid even-z lag sums."""
+    nxg, nyg, nzg, nzf = _mode_index_grids(ps)
+    Nx, Ny, Nzr = nxg.shape
+    Nz = int(nzf.size)
+    lags_i = np.rint(np.asarray(lags)).astype(int)
+    dx_mod = lags_i[:, 0] % Nx
+    dy_mod = lags_i[:, 1] % Ny
+    unique_dz, dz_inv = np.unique(lags_i[:, 2], return_inverse=True)
+    nzg_1d = nzg[0, 0]
+    z_edge = (nzg_1d == 0) | ((Nz % 2 == 0) & (nzg_1d == Nzr - 1))
+    mult_z = np.where(z_edge, 1.0, 2.0)
+    cos_z = (
+        np.cos(2.0 * np.pi * unique_dz[:, None] * nzg_1d[None, :] / Nz)
+        * mult_z[None, :]
+    )
+    n_dz = len(unique_dz)
+
+    def _eval(grid_flat: NDArray[np.floating]) -> NDArray[np.complexfloating]:
+        B = (grid_flat.reshape(Nx * Ny, Nzr) @ cos_z.T).reshape(Nx, Ny, n_dz)
+        F = np.fft.ifft2(B, axes=(0, 1), norm="forward")
+        return F[dx_mod, dy_mod, dz_inv]
+
+    return _eval
 
 
 def map_sampling_shot_diagonal(
@@ -1678,15 +1716,17 @@ def map_sampling_shot_diagonal(
     offset0 = pref_d * np.real(C @ B)
 
     k_in_np = np.asarray(k_in, dtype=float) if k_in is not None else None
-    cols = None
-    if k_in_np is not None:
-        shell_edges = np.concatenate(
-            ([0.0], 0.5 * (k_in_np[:-1] + k_in_np[1:]), [np.inf])
-        )
-        # full-grid shell lag scalars: T_d^(j) = sum_{q in shell j} t(q) e^{2pi i d.n/N}
-        nxg, nyg, nzg, nzf = _mode_index_grids(ps)
-        Nx, Ny, Nzr = nxg.shape
-        Nz = int(nzf.size)
+    has_full = (
+        hasattr(ps, "auto_power_matter_model_r")
+        and ps.auto_power_matter_model_r is not None
+    )
+    eval_lags = (
+        _prepare_even_z_lag_evaluator(ps, lags)
+        if (k_in_np is not None or has_full)
+        else None
+    )
+    ms = None
+    if k_in_np is not None or has_full:
         ms = (
             np.ones(k_mode.shape, dtype=float)
             if mode_scale is None
@@ -1694,52 +1734,32 @@ def map_sampling_shot_diagonal(
         )
         if ms.shape != k_mode.shape:
             raise ValueError("mode_scale must match the rFFT grid shape")
+
+    cols = None
+    if k_in_np is not None:
+        shell_edges = np.concatenate(
+            ([0.0], 0.5 * (k_in_np[:-1] + k_in_np[1:]), [np.inf])
+        )
+        # full-grid shell lag scalars: T_d^(j) = sum_{q in shell j} t(q) e^{2pi i d.n/N}
         n_in = len(k_in_np)
         T = np.zeros((n_in, len(lags)), dtype=np.complex128)
-        z_edge = (nzg[0, 0] == 0) | (
-            (Nz % 2 == 0) & (nzg[0, 0] == Nzr - 1)
-        )  # (Nzr,) edge mask
+        shell_idx = np.searchsorted(shell_edges, k_mode, side="right") - 1
+        t_s = np.empty_like(ms)
         for j in range(n_in):
-            shell = (k_mode >= shell_edges[j]) & (k_mode < shell_edges[j + 1])
+            shell = shell_idx == j
             if not shell.any():
                 continue
-            t_s = ms * shell
-            for i_d, (dx, dy, dz) in enumerate(lags):
-                ph = np.exp(
-                    2.0j * np.pi * (dx * nxg / Nx + dy * nyg / Ny + dz * nzg / Nz)
-                )
-                ph_m = np.exp(
-                    2.0j * np.pi * (dx * nxg / Nx + dy * nyg / Ny - dz * nzg / Nz)
-                )
-                terms = t_s * (ph + np.where(z_edge, 0.0, ph_m)).ravel()
-                T[j, i_d] = np.sum(terms)
+            t_s.fill(0.0)
+            t_s[shell] = ms[shell]
+            T[j] = eval_lags(t_s)
         cols = pref_m * np.real((T * G[None, :]) @ C.T)  # (n_in, n_out)
 
     full = None
-    if (
-        hasattr(ps, "auto_power_matter_model_r")
-        and ps.auto_power_matter_model_r is not None
-    ):
-        ms = (
-            np.ones(k_mode.shape, dtype=float)
-            if mode_scale is None
-            else np.asarray(mode_scale, dtype=float).ravel()
-        )
-        nxg, nyg, nzg, nzf = _mode_index_grids(ps)
-        Nx, Ny, Nzr = nxg.shape
-        Nz = int(nzf.size)
-        z_edge = (nzg[0, 0] == 0) | ((Nz % 2 == 0) & (nzg[0, 0] == Nzr - 1))
+    if has_full:
         pth = np.asarray(ps.auto_power_matter_model_r, dtype=float).ravel().copy()
         pth[0] = 0.0  # DC excluded, matching exact_window_models
         pth = pth * ms
-        T_full = np.zeros(len(lags), dtype=np.complex128)
-        # full-grid sum with the even z-extension of the (even) t·P grid
-        for i_d, (dx, dy, dz) in enumerate(lags):
-            ph = np.exp(2.0j * np.pi * (dx * nxg / Nx + dy * nyg / Ny + dz * nzg / Nz))
-            ph_m = np.exp(
-                2.0j * np.pi * (dx * nxg / Nx + dy * nyg / Ny - dz * nzg / Nz)
-            )
-            T_full[i_d] = np.sum(pth * (ph + np.where(z_edge, 0.0, ph_m)).ravel())
+        T_full = eval_lags(pth)
         full = pref_m * np.real(C @ (T_full * G))
 
     return {
@@ -1797,26 +1817,6 @@ def _yamamoto_xi_kernels_lm(
                 c_rfft = c_rfft / wh_safe
         xi[key] = np.fft.irfftn(c_rfft * wb_conj, s=shape, axes=axes)
     return xi
-
-
-def _yamamoto_xi_kernels(w, xhat, ells_out, *, deconvolve_mas, wh_safe):
-    """Real-space Yamamoto kernels ``xi[ℓ,m] = IFFT[FFT[w Y_ℓm] FFT[w]*]``."""
-    w_np = np.asarray(w, dtype=float)
-    w_tilde = np.fft.rfftn(w_np, norm="forward")
-    if deconvolve_mas:
-        w_tilde = w_tilde / wh_safe
-    needed = [(int(ell), m) for ell in ells_out for m in range(-int(ell), int(ell) + 1)]
-    xi = _yamamoto_xi_kernels_lm(
-        w_np,
-        w_np,
-        xhat,
-        needed,
-        deconvolve_mas=deconvolve_mas,
-        wh_safe=wh_safe,
-        wb_tilde=w_tilde,
-        wa_eq_wb=True,
-    )
-    return xi, w_tilde
 
 
 def _execute_mesh_window(

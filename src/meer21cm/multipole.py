@@ -45,7 +45,6 @@ from .estimator import (
 from .grid import (
     LightconeGriddingMixin,
     allowed_window_scheme,
-    bh_taper_cube,
     fourier_window_for_assignment,
 )
 from .model import ModelPowerSpectrum
@@ -1165,12 +1164,12 @@ class MultipolePowerSpectrum(
         self.upgrade_sampling_from_gridding = False
         self.box_buffkick = box_buffkick
         self.taper_func = taper_func
-        if init_box_from_map_data:
-            self.get_enclosing_box()
         self.grid_scheme = grid_scheme
         self.interlace_shift = interlace_shift
         self.flat_sky = flat_sky
         self.flat_sky_padding = flat_sky_padding
+        if init_box_from_map_data:
+            self.get_enclosing_box()
         self.k1dweights = k1dweights
 
         self._window_kind = str(window).lower()
@@ -1802,13 +1801,6 @@ class MultipolePowerSpectrum(
             return self._renorm_weights(1), self._renorm_weights(2)
         raise ValueError("which must be 'auto_1', 'auto_2', or 'cross'")
 
-    def _taper_cube(self, shape) -> NDArray[np.floating] | None:
-        """Product taper over :attr:`window_taper_axes`, or ``None``."""
-        axes = self._window_taper_axes
-        if not axes:
-            return None
-        return bh_taper_cube(shape, axes, taper_func=self.taper_func)
-
     def _window_mode_scale(
         self, which: str | None = None
     ) -> NDArray[np.floating] | None:
@@ -1848,15 +1840,6 @@ class MultipolePowerSpectrum(
         if samp is None:
             return w_mas2
         return w_mas2 * samp
-
-    def _inner_mode_taper_weights(self) -> NDArray[np.floating]:
-        """Estimator :math:`w(x)`: CIC counts after ``apply_taper_to_field``.
-
-        ``window_taper_axes`` selects this inner-mode branch; it does not
-        remultiply :math:`T`.  Call :meth:`apply_taper_to_field` (or set
-        ``weights_1`` to already-tapered CIC) before building the window.
-        """
-        return np.asarray(self._renorm_weights(), dtype=float)
 
     def _use_mas_out(self) -> bool:
         """True when an untapered curved-sky lightcone uses MAS-at-output kernels."""

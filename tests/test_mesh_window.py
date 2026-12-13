@@ -84,16 +84,26 @@ def _configure_bins(fps, k_hi=0.18):
     return fps
 
 
+_CACHED_BOX_K_MODE = None
+
+
+def _box_k_mode():
+    global _CACHED_BOX_K_MODE
+    if _CACHED_BOX_K_MODE is None:
+        _CACHED_BOX_K_MODE = np.asarray(
+            FieldPowerSpectrum(
+                np.zeros(BOX_NDIM, dtype="f4"),
+                BOX_LEN,
+                _skip_specification=True,
+            ).k_mode,
+            dtype=float,
+        )
+    return _CACHED_BOX_K_MODE
+
+
 def _make_fps(seed, weights, los_observer, n_seed=None):
     """A windowed Gaussian realisation with the given observer."""
-    k_mode = np.asarray(
-        FieldPowerSpectrum(
-            np.zeros(BOX_NDIM, dtype="f4"),
-            BOX_LEN,
-            _skip_specification=True,
-        ).k_mode,
-        dtype=float,
-    )
+    k_mode = _box_k_mode()
     if n_seed is None:
         n_seed = seed
     field = generate_gaussian_field(
@@ -108,6 +118,30 @@ def _make_fps(seed, weights, los_observer, n_seed=None):
         _skip_specification=True,
     )
     return _configure_bins(fps)
+
+
+@pytest.fixture(scope="module")
+def mesh_plain_true_obs():
+    """Shared read-only (fps, weights, k_in, mat) for the 48^3 true-observer box."""
+    weights = _mask(BOX_NDIM, BOX_LEN)
+    fps = _make_fps(0, weights, _true_observer())
+    k_in = np.geomspace(0.012, 0.16, N_K_IN)
+    mat = build_mesh_window_matrix(
+        fps, k_in, ells=ELLS, weights=weights, mode_scale=None
+    )
+    return fps, weights, k_in, mat
+
+
+@pytest.fixture(scope="module")
+def mesh_plain_far_obs():
+    """Shared read-only (fps, weights, k_in, mat) for the 48^3 far-observer box."""
+    weights = _mask(BOX_NDIM, BOX_LEN)
+    fps = _make_fps(0, weights, _far_observer())
+    k_in = np.geomspace(0.012, 0.16, N_K_IN)
+    mat = build_mesh_window_matrix(
+        fps, k_in, ells=ELLS, weights=weights, mode_scale=None
+    )
+    return fps, weights, k_in, mat
 
 
 def _bin(fps, p3d):
@@ -221,14 +255,9 @@ def test_extend_hermitian_z_matches_fftn():
 # ---------------------------------------------------------------------------
 
 
-def test_mesh_window_matrix_matches_direct_convolution():
-    weights = _mask(BOX_NDIM, BOX_LEN)
-    fps = _make_fps(0, weights, _true_observer())
-    k_in = np.geomspace(0.012, 0.16, N_K_IN)
+def test_mesh_window_matrix_matches_direct_convolution(mesh_plain_true_obs):
+    fps, weights, k_in, mat = mesh_plain_true_obs
     theory_nodes = _theory_grid(k_in)
-    mat = build_mesh_window_matrix(
-        fps, k_in, ells=ELLS, weights=weights, mode_scale=None
-    )
     model = mat.apply({0: theory_nodes})
     direct = _direct_mesh_model(fps, weights, k_in, theory_nodes)
     for ell in ELLS:
@@ -286,18 +315,13 @@ def test_mesh_window_out_mode_scale_identity_matches_default():
 # ---------------------------------------------------------------------------
 
 
-def test_mesh_window_far_observer_matches_discrete_mu():
+def test_mesh_window_far_observer_matches_discrete_mu(mesh_plain_far_obs):
     """Far observer: the mesh cube is (2ℓ+1)L_ℓ(k̂·n̂_ref)|w̃|², so the
     binned result must equal the discrete-μ binning of the scalar window."""
     from scipy.special import eval_legendre
 
-    weights = _mask(BOX_NDIM, BOX_LEN)
-    fps = _make_fps(0, weights, _far_observer())
-    k_in = np.geomspace(0.012, 0.16, N_K_IN)
+    fps, weights, k_in, mat = mesh_plain_far_obs
     theory_nodes = _theory_grid(k_in)
-    mat = build_mesh_window_matrix(
-        fps, k_in, ells=ELLS, weights=weights, mode_scale=None
-    )
     model = mat.apply({0: theory_nodes})
 
     # discrete-μ reference: R bin[(2ℓ+1)L_ℓ(μ_n) (|w̃|² ⊛ P_pw)]
@@ -331,19 +355,15 @@ def test_mesh_window_far_observer_matches_discrete_mu():
         ), f"ell={ell}: far-observer mesh != discrete-μ"
 
 
-def test_mesh_window_monopole_is_los_independent():
-    weights = _mask(BOX_NDIM, BOX_LEN)
-    k_in = np.geomspace(0.012, 0.16, N_K_IN)
+def test_mesh_window_monopole_is_los_independent(
+    mesh_plain_true_obs, mesh_plain_far_obs
+):
+    _, _, k_in, mat_true = mesh_plain_true_obs
+    _, _, _, mat_far = mesh_plain_far_obs
     theory_nodes = _theory_grid(k_in)
 
-    fps_true = _make_fps(0, weights, _true_observer())
-    m_true = build_mesh_window_matrix(
-        fps_true, k_in, ells=ELLS, weights=weights, mode_scale=None
-    ).apply({0: theory_nodes})
-    fps_far = _make_fps(0, weights, _far_observer())
-    m_far = build_mesh_window_matrix(
-        fps_far, k_in, ells=ELLS, weights=weights, mode_scale=None
-    ).apply({0: theory_nodes})
+    m_true = mat_true.apply({0: theory_nodes})
+    m_far = mat_far.apply({0: theory_nodes})
 
     # the monopole is n̂-independent (|F0|² does not involve n̂) ...
     assert np.allclose(
@@ -359,16 +379,11 @@ def test_mesh_window_monopole_is_los_independent():
 # ---------------------------------------------------------------------------
 
 
-def test_mesh_window_true_observer_p2p4_within_noise():
+def test_mesh_window_true_observer_p2p4_within_noise(mesh_plain_true_obs):
     """The mesh window must predict the true-observer Yamamoto multipoles of
     a windowed isotropic field within the seed scatter (median |Δ/σ| ≤ 2)."""
-    weights = _mask(BOX_NDIM, BOX_LEN)
-    fps0 = _make_fps(0, weights, _true_observer())
-    k_in = np.geomspace(0.012, 0.16, N_K_IN)
+    _, weights, k_in, mat = mesh_plain_true_obs
     theory_nodes = _theory_grid(k_in)
-    mat = build_mesh_window_matrix(
-        fps0, k_in, ells=ELLS, weights=weights, mode_scale=None
-    )
     model = mat.apply({0: theory_nodes})
 
     data = {ell: [] for ell in ELLS}
@@ -451,20 +466,16 @@ def test_shot_diagonal_matches_direct_per_cell():
         ), f"mode {(i, j, k)}: lag {lag:.6g} != direct {direct:.6g}"
 
 
-def test_shot_offset_matches_helper():
+def test_shot_offset_matches_helper(mesh_plain_true_obs):
     """The mesh matrix with map_m2: the P0 rows subtract the model's own
     diagonal per column and apply() adds the data's diagonal as an offset."""
+    _, weights, k_in, mat_plain = mesh_plain_true_obs
     fps = _shot_fps()
-    weights = _mask(BOX_NDIM, BOX_LEN)
     rng = np.random.default_rng(7)
     n_cell = fps.pix_coor_in_box.shape[0]
     m2 = rng.uniform(0.0, 2.0, n_cell)
-    k_in = np.geomspace(0.012, 0.16, N_K_IN)
     theory_nodes = _theory_grid(k_in)
 
-    mat_plain = build_mesh_window_matrix(
-        fps, k_in, ells=ELLS, weights=weights, mode_scale=None
-    )
     mat_shot = build_mesh_window_matrix(
         fps, k_in, ells=ELLS, weights=weights, mode_scale=None, map_m2=m2
     )
@@ -816,18 +827,15 @@ def test_cell_grid_los_reproduces_the_deposited_cube():
             ), f"ell={ell} m={m}: {from_cells:.6e} vs {from_cube:.6e}"
 
 
-def test_mesh_window_diag_correction_is_a_pure_diagonal():
+def test_mesh_window_diag_correction_is_a_pure_diagonal(mesh_plain_true_obs):
     """diag_correction adds T(k) P(k) only: no leakage between k_in shells."""
-    weights = _mask(BOX_NDIM, BOX_LEN)
-    fps = _make_fps(0, weights, _true_observer())
-    k_in = np.geomspace(0.012, 0.16, N_K_IN)
+    fps, weights, k_in, mat0 = mesh_plain_true_obs
     rng = np.random.default_rng(11)
     corr = {
         (ell, m): rng.normal(size=np.asarray(fps.k_mode).shape) * 1e-3
         for ell in ELLS
         for m in range(-ell, ell + 1)
     }
-    mat0 = build_mesh_window_matrix(fps, k_in, ells=ELLS, weights=weights)
     mat1 = build_mesh_window_matrix(
         fps, k_in, ells=ELLS, weights=weights, diag_correction=corr
     )
@@ -962,7 +970,7 @@ def test_beam_legs_l0_truncation_fails_above_monopole():
         assert err_quad[b] <= err_quad[a], (a, b, err_quad)
 
 
-def test_mesh_window_mode_groups_reduce_to_ungrouped():
+def test_mesh_window_mode_groups_reduce_to_ungrouped(mesh_plain_true_obs):
     """Splitting each |k| bin into |mu| groups is exact for identical kernels.
 
     The group fill must be additive with the *full* bin weight as the
@@ -970,13 +978,10 @@ def test_mesh_window_mode_groups_reduce_to_ungrouped():
     """
     from meer21cm.multipole_ops import beam_mode_group_index
 
-    weights = _mask(BOX_NDIM, BOX_LEN)
-    fps = _make_fps(0, weights, _true_observer())
-    k_in = np.geomspace(0.012, 0.16, N_K_IN)
+    fps, weights, k_in, mat_plain = mesh_plain_true_obs
     theory_nodes = _theory_grid(k_in)
     idx, n_group = beam_mode_group_index(fps, n_mu=3)
 
-    mat_plain = build_mesh_window_matrix(fps, k_in, ells=ELLS, weights=weights)
     mat_grouped = build_mesh_window_matrix(
         fps,
         k_in,
@@ -996,7 +1001,7 @@ def test_mesh_window_mode_groups_reduce_to_ungrouped():
         ), f"ell={ell}: mu-grouped fill != ungrouped"
 
 
-def test_mesh_window_theory_groups_reduce_to_ungrouped():
+def test_mesh_window_theory_groups_reduce_to_ungrouped(mesh_plain_true_obs):
     """Splitting the *theory* shell into |mu| groups is exact for one kernel.
 
     The theory-mode beam path (``in_bin_weights``) sums groups into the
@@ -1006,15 +1011,12 @@ def test_mesh_window_theory_groups_reduce_to_ungrouped():
     """
     from meer21cm.multipole_ops import beam_theory_mode_groups
 
-    weights = _mask(BOX_NDIM, BOX_LEN)
-    fps = _make_fps(0, weights, _true_observer())
-    k_in = np.geomspace(0.012, 0.16, N_K_IN)
+    fps, weights, k_in, mat_plain = mesh_plain_true_obs
     theory_nodes = _theory_grid(k_in)
     idx, n_group = beam_theory_mode_groups(fps, n_mu=3)
     assert n_group == 3
     assert set(np.unique(idx)) == {0, 1, 2}
 
-    mat_plain = build_mesh_window_matrix(fps, k_in, ells=ELLS, weights=weights)
     mat_grouped = build_mesh_window_matrix(
         fps,
         k_in,
@@ -2332,3 +2334,226 @@ def test_accumulate_cubes_presum_and_q_batched_match_column_sum():
     np.testing.assert_allclose(
         mat_full.matrix, mat_chunks.matrix, rtol=1e-12, atol=1e-12
     )
+
+
+def test_mesh_window_nonbatched_fallback_workers_and_k_in_regimes():
+    """Pins the non-batched ell'>0 fallback path (large boxes / out_bin_weights),
+    list_mesh_window_columns, (g, j) chunks, progress callback, 1D theory cubes,
+    explicit weights_2 / out_mode_scale_extra, accumulate guards, and propose_mesh_k_in.
+    """
+    from meer21cm.window import (
+        DiscreteShellWindowMatrix,
+        accumulate_mesh_window_cubes,
+        accumulate_mesh_window_matrices,
+        build_mesh_window_mas_out,
+        list_mesh_window_columns,
+        propose_mesh_k_in,
+        sum_mesh_window_cubes,
+    )
+
+    ndim = (10, 10, 10)
+    blen = (120.0, 120.0, 120.0)
+    w = _asymmetric_mask(ndim, blen)
+    w2 = np.flip(w, axis=0).copy()
+    fps = FieldPowerSpectrum(
+        np.ones(ndim, dtype="f8"),
+        blen,
+        weights_1=w,
+        los="endpoint",
+        los_observer=np.array([-60.0, -60.0, 220.0]),
+        _skip_specification=True,
+    )
+    fps.k1dbins = np.linspace(0.05, 0.22, 4)
+    fps.k1dweights = np.ones_like(fps.k_mode, dtype=float)
+    fps.k1dweights[0, 0, 0] = 0.0
+    k_in = propose_mesh_k_in(fps, n=8)
+    n_out = len(fps.k1dbins) - 1
+    rfft_shape = fps.k_mode.shape
+    rng = np.random.default_rng(31)
+
+    # 1. Non-batched ell'>0 fallback parity (out_bin_weights forces use_fast_valid=False)
+    #    including leg_scale on ell'=0 and multi-pole ells_in=(0, 2, 4)!
+    leg_s = {
+        (ell, m): 1.0 + 0.03 * rng.normal(size=rfft_shape)
+        for ell in (0, 2, 4)
+        for m in range(-ell, ell + 1)
+    }
+    mat_batched = build_mesh_window_matrix(
+        fps,
+        k_in,
+        weights=w,
+        weights_2=w2,
+        ells=(0, 2, 4),
+        ells_in=(0, 2, 4),
+        los="endpoint",
+        leg_scale=leg_s,
+    )
+    mat_nonbatched = build_mesh_window_matrix(
+        fps,
+        k_in,
+        weights=w,
+        weights_2=w2,
+        ells=(0, 2, 4),
+        ells_in=(0, 2, 4),
+        los="endpoint",
+        out_bin_weights=[w] * n_out,
+        leg_scale=leg_s,
+    )
+    np.testing.assert_allclose(
+        mat_nonbatched.matrix, mat_batched.matrix, rtol=1e-12, atol=1e-12
+    )
+
+    # 2. list_mesh_window_columns across plain, in_group_index, in_group_scale, column_empty & guard
+    assert list_mesh_window_columns(5) == [0, 1, 2, 3, 4]
+    gi = np.zeros(fps.k_mode.size, dtype=int)
+    gi[::2] = 0
+    gi[1::2] = 2  # group 1 intentionally empty!
+    k_flat = fps.k_mode.ravel()
+    edges = np.concatenate(([0.0], 0.5 * (k_in[:-1] + k_in[1:]), [np.inf]))
+    in_shell = [
+        (k_flat >= edges[j]) & (k_flat < edges[j + 1]) for j in range(len(k_in))
+    ]
+    cols_gi = list_mesh_window_columns(
+        len(k_in),
+        in_group_index=gi,
+        in_shell=in_shell,
+        in_bin_weights=lambda j, g: None if (j == 0 and g == 0) else w,
+    )
+    assert all(g in (0, 2) for g, _ in cols_gi)
+    assert (0, 0) not in cols_gi
+    cols_sc = list_mesh_window_columns(
+        3,
+        in_group_scale=[np.ones(rfft_shape), np.ones(rfft_shape)],
+        column_empty=lambda j, g: (j == 1 and g == 1),
+    )
+    assert (1, 1) not in cols_sc and len(cols_sc) == 5
+    with pytest.raises(ValueError, match="require in_group_index"):
+        list_mesh_window_columns(3, in_bin_weights=lambda j, g: w)
+
+    # 3. 1D theory= cubes + progress callback + (g, j) column chunks
+    seen = []
+    th1d = 100.0 * (k_in / 0.1) ** (-1.2)
+    cubes_1d = accumulate_mesh_window_cubes(
+        fps,
+        k_in,
+        weights=w,
+        ells=(0, 2),
+        ells_in=(0,),
+        theory=th1d,
+        progress=lambda: seen.append(1),
+    )
+    assert len(seen) == len(k_in)
+    mat_0 = build_mesh_window_matrix(fps, k_in, weights=w, ells=(0, 2), ells_in=(0,))
+    pred_0 = mat_0.apply({0: th1d})
+    for ell in (0, 2):
+        np.testing.assert_allclose(_bin(fps, cubes_1d[ell]), pred_0[ell], rtol=1e-12)
+
+    # (g, j) column chunks with in_group_index + in_bin_weights
+    gi_2 = (np.arange(fps.k_mode.size) % 2).reshape(rfft_shape)
+    all_gj = list_mesh_window_columns(
+        len(k_in), in_group_index=gi_2, in_shell=in_shell, in_bin_weights=lambda j, g: w
+    )
+    mid = len(all_gj) // 2
+    p_a = build_mesh_window_matrix(
+        fps,
+        k_in,
+        weights=w,
+        ells=(0, 2),
+        in_group_index=gi_2,
+        in_bin_weights=lambda j, g: w,
+        columns=all_gj[:mid],
+    )
+    p_b = build_mesh_window_matrix(
+        fps,
+        k_in,
+        weights=w,
+        ells=(0, 2),
+        in_group_index=gi_2,
+        in_bin_weights=lambda j, g: w,
+        columns=all_gj[mid:],
+    )
+    p_sum = accumulate_mesh_window_matrices([p_a, p_b])
+    np.testing.assert_allclose(p_sum.matrix, mat_0.matrix, rtol=1e-12, atol=1e-12)
+
+    # 4. MAS-out explicit weights_2 & out_mode_scale_extra (+ shape mismatch guard)
+    fps.grid_scheme = "cic"
+    extra_s = 1.0 + 0.1 * rng.random(rfft_shape)
+    mat_ex = build_mesh_window_mas_out(
+        fps,
+        k_in,
+        renorm_weights=w,
+        renorm_weights_2=w2,
+        weights_2=w2,
+        raw_comb=w,
+        ells=(0, 2),
+        out_mode_scale_extra=extra_s,
+    )
+    assert mat_ex.matrix.shape == (2 * n_out, len(k_in))
+    with pytest.raises(ValueError, match="out_mode_scale_extra shape"):
+        build_mesh_window_mas_out(
+            fps,
+            k_in,
+            renorm_weights=w,
+            raw_comb=w,
+            out_mode_scale_extra=np.ones((2, 2, 2)),
+        )
+
+    # 5. accumulate_mesh_window_matrices offset propagation & error guards
+    m_off1 = DiscreteShellWindowMatrix(
+        matrix=np.ones((2, 3)),
+        k_in=np.array([0.1, 0.2, 0.3]),
+        k_out=np.array([0.15, 0.25]),
+        nmodes=np.array([4.0, 8.0]),
+        ells=(0,),
+        offset=None,
+    )
+    m_off2 = DiscreteShellWindowMatrix(
+        matrix=2.0 * np.ones((2, 3)),
+        k_in=np.array([0.1, 0.2, 0.3]),
+        k_out=np.array([0.15, 0.25]),
+        nmodes=np.array([4.0, 8.0]),
+        ells=(0,),
+        offset={0: np.array([5.0, 6.0])},
+    )
+    m_acc = accumulate_mesh_window_matrices([m_off1, m_off2])
+    np.testing.assert_allclose(m_acc.matrix, 3.0)
+    np.testing.assert_allclose(m_acc.offset[0], [5.0, 6.0])
+    with pytest.raises(ValueError, match="at least one matrix"):
+        accumulate_mesh_window_matrices([])
+    with pytest.raises(ValueError, match="mismatched matrix shapes"):
+        accumulate_mesh_window_matrices(
+            [
+                m_off1,
+                DiscreteShellWindowMatrix(
+                    matrix=np.ones((2, 2)),
+                    k_in=np.array([0.1, 0.2]),
+                    k_out=np.array([0.15, 0.25]),
+                    nmodes=np.array([4.0, 8.0]),
+                    ells=(0,),
+                ),
+            ]
+        )
+    with pytest.raises(ValueError, match="mismatched k_in"):
+        accumulate_mesh_window_matrices(
+            [
+                m_off1,
+                DiscreteShellWindowMatrix(
+                    matrix=np.ones((2, 3)),
+                    k_in=np.array([0.1, 0.2, 0.4]),
+                    k_out=np.array([0.15, 0.25]),
+                    nmodes=np.array([4.0, 8.0]),
+                    ells=(0,),
+                ),
+            ]
+        )
+    with pytest.raises(ValueError, match="at least one partial"):
+        sum_mesh_window_cubes([])
+
+    # 6. propose_mesh_k_in without k1dweights, small n_above, and missing k1dbins guard
+    fps.k1dweights = None
+    k_no_w = propose_mesh_k_in(fps, n=6)
+    assert k_no_w[-1] >= float(np.max(fps.k_mode))
+    assert np.all(np.diff(k_no_w) > 0)
+    fps.k1dbins = None
+    with pytest.raises(ValueError, match="k1dbins is required"):
+        propose_mesh_k_in(fps, n=8)

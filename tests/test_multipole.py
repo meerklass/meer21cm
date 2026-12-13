@@ -38,7 +38,21 @@ def _configure_bins(obj, k_hi=0.22):
     return obj
 
 
+_DEFAULT_PK_FNC = None
+_COSMO_KWARGS = frozenset(
+    {
+        "true_cosmology",
+        "fiducial_cosmology",
+        "z",
+        "nu",
+        "camb_kmax",
+        "camb_k_per_logint",
+    }
+)
+
+
 def _make_mps(**kwargs):
+    global _DEFAULT_PK_FNC
     defaults = dict(
         field_1=np.ones(BOX_NDIM, dtype="f8"),
         box_len=BOX_LEN,
@@ -52,6 +66,11 @@ def _make_mps(**kwargs):
     )
     defaults.update(kwargs)
     mps = MultipolePowerSpectrum(**defaults)
+    if _COSMO_KWARGS.isdisjoint(kwargs):
+        if _DEFAULT_PK_FNC is None:
+            _DEFAULT_PK_FNC = mps.matter_power_spectrum_fnc
+        else:
+            mps._matter_power_spectrum_fnc = _DEFAULT_PK_FNC
     return _configure_bins(mps)
 
 
@@ -1252,6 +1271,558 @@ def test_map_sampling_mode_scale_z_resolved_exact_parity():
         ref += b_t * step_window_attenuation(kz, dpar_eff, p=2)
     ref /= len(dpar_ch)
     np.testing.assert_allclose(got, ref, rtol=1e-14, atol=1e-14)
+
+
+def test_curved_sky_lpp_kaiser_auto_cross_and_parameter_recovery():
+    """Physical Stage 1-4D closure: 24 LPP Kaiser realizations with curved-sky
+    local LOS (R/L=1.5), asymmetric field+grid weights, auto_1/auto_2/cross
+    (P0/P1/P2/P4), negative controls (global-PP and W_{ell,0}-only), (T_HI, b_1)
+    degeneracy breaking via P0+P2 without rebuilding W, and cubes/helper parity."""
+    from scipy.optimize import minimize
+
+    from meer21cm.mock import generate_gaussian_field
+    from meer21cm.power_ops import bin_3d_to_1d, configure_k1d_bins
+    from meer21cm.multipole import run_model_cube_column
+    from meer21cm.spherical import unit_khat_from_k_vec
+    from meer21cm.window import (
+        accumulate_mesh_window_mas_out_cubes,
+        predict_mesh_windowed_multipoles,
+    )
+
+    box_ndim = (21, 21, 21)
+    box_len = (600.0, 600.0, 600.0)
+    # Box center is (300, 300, 300); observer offset puts center at (0, 0, 540) => R/L = 0.9
+    # Wide footprint (sigma_perp=210 Mpc) gives ~22 deg RMS opening angle: pure sky curvature
+    # makes global-PP biased on P2 while mean LOS is still +z!
+    obs = np.array([-300.0, -300.0, 240.0], dtype=float)
+    b1_true, b2_true, t_hi_true = 1.4, 2.1, 0.25
+    n_seed = 32
+
+    # Asymmetric field-level footprints and grid-level (FKP-like) weights for tracers 1 & 2
+    resol = np.asarray(box_len) / np.asarray(box_ndim)
+    coords = [
+        (np.arange(n) + 0.5) * r - 0.5 * L for n, r, L in zip(box_ndim, resol, box_len)
+    ]
+    xx, yy, zz = np.meshgrid(*coords, indexing="ij")
+    wf1 = np.exp(
+        -0.5
+        * (
+            (xx + 25.0) ** 2 / 210.0**2
+            + (yy - 15.0) ** 2 / 200.0**2
+            + zz**2 / 145.0**2
+        )
+    )
+    wg1 = 0.6 + 0.4 * np.exp(-0.5 * (zz / 200.0) ** 2)
+    wf2 = np.exp(
+        -0.5
+        * (
+            (xx - 30.0) ** 2 / 195.0**2
+            + (yy + 20.0) ** 2 / 210.0**2
+            + (zz - 15.0) ** 2 / 150.0**2
+        )
+    )
+    wg2 = 0.5 + 0.5 * np.exp(-0.5 * (xx / 190.0) ** 2)
+
+    mps = _make_mps(
+        field_1=np.ones(box_ndim, dtype="f8"),
+        field_2=np.ones(box_ndim, dtype="f8"),
+        box_len=box_len,
+        weights_field_1=wf1,
+        weights_grid_1=wg1,
+        weights_field_2=wf2,
+        weights_grid_2=wg2,
+        los="endpoint",
+        los_observer=obs,
+        kaiser_rsd=True,
+        tracer_bias_1=b1_true,
+        tracer_bias_2=b2_true,
+        mean_amp_1=t_hi_true,
+        mean_amp_2=1.0,
+        cross_coeff=1.0,
+        window="mesh",
+        window_which="auto_1",
+        window_ells=(0, 2, 4),
+        n_k_in=16,
+    )
+    configure_k1d_bins(mps, n_bins=6, kmax_frac=0.65, k_lo_floor=0.018)
+
+    f_true = float(mps.f_growth_true)
+    k_mode = np.asarray(mps.k_mode, dtype=float)
+    pm_3d = np.where(
+        k_mode > 0.0,
+        np.asarray(mps.matter_power_spectrum_fnc(k_mode), dtype=float),
+        0.0,
+    )
+    khx, khy, khz = unit_khat_from_k_vec(mps.k_vec)
+    khat_pairs = (
+        (0, 0, khx * khx, 1.0),
+        (1, 1, khy * khy, 1.0),
+        (2, 2, khz * khz, 1.0),
+        (0, 1, khx * khy, 2.0),
+        (0, 2, khx * khz, 2.0),
+        (1, 2, khy * khz, 2.0),
+    )
+    xhat = mps.los_xhat
+
+    # Build mesh window models for auto_1, auto_2, cross (even + odd dipole), and W_{ell,0} negative control
+    mps.window_which = "auto_1"
+    w_auto1 = mps.run_window_matrix()
+    mod_auto1 = {ell: v.copy() for ell, v in mps.model_multipoles["P_ell"].items()}
+
+    # Same-object API closure: run_model_power_3d, column cube workers, and MAS-out helpers
+    cubes_ser = mps.run_model_power_3d()
+    for ell in (0, 2, 4):
+        p1_cube, _, _ = bin_3d_to_1d(
+            cubes_ser[ell], mps.k_mode, mps.k1dbins, weights=mps.k1dweights
+        )
+        np.testing.assert_allclose(
+            p1_cube,
+            mod_auto1[ell],
+            rtol=1e-11,
+            atol=1e-11 * np.max(np.abs(mod_auto1[0])),
+        )
+    cube_args = mps.get_arg_list_for_model_cubes(n_chunks=3)
+    cube_parts = [run_model_cube_column(kw, cols) for kw, cols in cube_args]
+    cubes_par = mps.accumulate_model_cubes(cube_parts)
+    for ell in (0, 2, 4):
+        np.testing.assert_allclose(
+            cubes_par[ell], cubes_ser[ell], rtol=1e-11, atol=1e-12
+        )
+
+    # predict_mesh_windowed_multipoles & accumulate_mesh_window_mas_out_cubes parity
+    w_eff_1 = wf1 * wg1
+    pred_mas = predict_mesh_windowed_multipoles(
+        mps,
+        k_in=w_auto1.k_in,
+        renorm_weights=w_eff_1,
+        ells=(0, 2, 4),
+        ells_in=(0, 2, 4),
+        raw_comb=w_eff_1,
+        which="auto_1",
+    )
+    p_in_a1 = mps.get_theory_multipoles_kmu(
+        w_auto1.k_in, ells=(0, 2, 4), nmu=mps.theory_nmu, which="auto_1"
+    )["P_ell"]
+    cubes_mas = accumulate_mesh_window_mas_out_cubes(
+        mps,
+        w_auto1.k_in,
+        renorm_weights=w_eff_1,
+        theory_ells=p_in_a1,
+        ells=(0, 2, 4),
+        ells_in=(0, 2, 4),
+        raw_comb=w_eff_1,
+    )
+    for ell in (0, 2, 4):
+        p1_mas, _, _ = bin_3d_to_1d(
+            cubes_mas[ell], mps.k_mode, mps.k1dbins, weights=mps.k1dweights
+        )
+        np.testing.assert_allclose(
+            p1_mas, pred_mas[ell], rtol=1e-11, atol=1e-11 * np.max(np.abs(pred_mas[0]))
+        )
+
+    # Negative control: monopole-only W_{ell,0} (old broken approximation)
+    mps.window_ells_in = (0,)
+    mps.run_window_matrix()
+    mod_w_ell0 = {ell: v.copy() for ell, v in mps.model_multipoles["P_ell"].items()}
+    mps.window_ells_in = None
+
+    # auto_2 model
+    mps.window_which = "auto_2"
+    mps.run_window_matrix()
+    mod_auto2 = {ell: v.copy() for ell, v in mps.model_multipoles["P_ell"].items()}
+
+    # cross models: wide_angle=False vs wide_angle=True (endpoint & firstpoint)
+    mps.window_which = "cross"
+    mps.window_ells = (0, 1, 2, 4)
+    mps.wide_angle = False
+    mps.run_window_matrix()
+    mod_cross_nowa = {ell: v.copy() for ell, v in mps.model_multipoles["P_ell"].items()}
+    mps.wide_angle = True
+    mps.run_window_matrix()
+    mod_cross_wa_ep = {
+        ell: v.copy() for ell, v in mps.model_multipoles["P_ell"].items()
+    }
+    mps.los = "firstpoint"
+    mps.run_window_matrix()
+    mod_cross_wa_fp = {
+        ell: v.copy() for ell, v in mps.model_multipoles["P_ell"].items()
+    }
+    mps.los = "endpoint"
+
+    # Measure 24 local-LOS LPP Kaiser realizations (same seeds for positive & negative controls)
+    acc_a1 = {ell: [] for ell in (0, 2, 4)}
+    acc_a1_global = {ell: [] for ell in (0, 2, 4)}
+    acc_a2 = {ell: [] for ell in (0, 2, 4)}
+    acc_cr_ep = {ell: [] for ell in (0, 1, 2, 4)}
+    acc_cr_fp = {ell: [] for ell in (0, 1, 2, 4)}
+
+    for seed in range(n_seed):
+        dm = generate_gaussian_field(box_ndim, box_len, pm_3d, 700 + seed)
+        dm_k = np.fft.rfftn(dm)
+        d_rsd = np.zeros(box_ndim, dtype=float)
+        for i, j, k_ij, mult in khat_pairs:
+            d_rsd += (mult * xhat[i] * xhat[j]) * np.fft.irfftn(
+                k_ij * dm_k, s=box_ndim, axes=(0, 1, 2)
+            )
+        f1 = t_hi_true * wf1 * (b1_true * dm + f_true * d_rsd)
+        f2 = wf2 * (b2_true * dm + f_true * d_rsd)
+
+        mps.field_1 = f1
+        mps.field_2 = f2
+        mps.los = "endpoint"
+        m_a1 = mps.measure_multipoles(
+            which="auto_1",
+            k1dbins=mps.k1dbins,
+            ells=(0, 2, 4),
+            k1dweights=mps.k1dweights,
+        )
+        m_a2 = mps.measure_multipoles(
+            which="auto_2",
+            k1dbins=mps.k1dbins,
+            ells=(0, 2, 4),
+            k1dweights=mps.k1dweights,
+        )
+        m_ce = mps.measure_multipoles(
+            which="cross",
+            k1dbins=mps.k1dbins,
+            ells=(0, 1, 2, 4),
+            k1dweights=mps.k1dweights,
+        )
+        mps.los = "firstpoint"
+        m_cf = mps.measure_multipoles(
+            which="cross",
+            k1dbins=mps.k1dbins,
+            ells=(0, 1, 2, 4),
+            k1dweights=mps.k1dweights,
+        )
+        mps.los = "global"
+        m_gl = mps.measure_multipoles(
+            which="auto_1",
+            k1dbins=mps.k1dbins,
+            ells=(0, 2, 4),
+            k1dweights=mps.k1dweights,
+        )
+        for ell in (0, 2, 4):
+            acc_a1[ell].append(m_a1.P_ell[ell])
+            acc_a1_global[ell].append(m_gl.P_ell[ell])
+            acc_a2[ell].append(m_a2.P_ell[ell])
+        for ell in (0, 1, 2, 4):
+            acc_cr_ep[ell].append(m_ce.P_ell[ell])
+            acc_cr_fp[ell].append(m_cf.P_ell[ell])
+
+    def _cv_stats(samples, model):
+        arr = np.asarray(samples, dtype=float)
+        mean = np.mean(arr, axis=0)
+        sem = np.std(arr, axis=0, ddof=1) / np.sqrt(arr.shape[0])
+        pull = (mean - model) / sem
+        return (
+            mean,
+            sem,
+            pull,
+            float(np.median(np.abs(pull))),
+            float(np.mean(pull**2)),
+        )
+
+    # 1. Positive controls: auto_1, auto_2, cross (P0, P2, P4) close within cosmic variance
+    a1_mean, a1_sem = {}, {}
+    for ell in (0, 2, 4):
+        m1, s1, _, med1, rchi1 = _cv_stats(acc_a1[ell], mod_auto1[ell])
+        a1_mean[ell], a1_sem[ell] = m1, s1
+        assert (
+            med1 < 1.5 and rchi1 < 2.2
+        ), f"auto_1 ell={ell}: med|pull|={med1:.2f}, chi2/dof={rchi1:.2f}"
+        _, _, _, med2, rchi2 = _cv_stats(acc_a2[ell], mod_auto2[ell])
+        assert (
+            med2 < 1.5 and rchi2 < 2.2
+        ), f"auto_2 ell={ell}: med|pull|={med2:.2f}, chi2/dof={rchi2:.2f}"
+        _, _, _, medc, rchic = _cv_stats(acc_cr_ep[ell], mod_cross_wa_ep[ell])
+        assert (
+            medc < 1.5 and rchic < 2.2
+        ), f"cross ell={ell}: med|pull|={medc:.2f}, chi2/dof={rchic:.2f}"
+
+    # 2. Negative controls on the exact same 32 seeds must fail decisively!
+    _, _, pull_w0_p2, _, _ = _cv_stats(acc_a1[2], mod_w_ell0[2])
+    assert (
+        float(np.sqrt(np.mean(pull_w0_p2**2))) > 6.0
+    ), f"W_{{ell,0}} negative control did not fail P2 strongly: rms pull={np.sqrt(np.mean(pull_w0_p2**2)):.2f}"
+    # Global-PP estimator vs Yamamoto on the exact same seeds (paired difference cancels
+    # cosmic variance, isolating pure sky-curvature suppression of P2 even with mean LOS along +z)
+    gl_diff = np.asarray(acc_a1_global[2]) - np.asarray(acc_a1[2])
+    gl_diff_sem = np.std(gl_diff, axis=0, ddof=1) / np.sqrt(n_seed)
+    paired_pull_gl = np.mean(gl_diff, axis=0) / gl_diff_sem
+    assert float(np.sqrt(np.sum(paired_pull_gl**2))) > 9.0, (
+        f"Global-PP curvature negative control too weak: combined paired SNR="
+        f"{np.sqrt(np.sum(paired_pull_gl**2)):.2f}"
+    )
+
+    # 3. Asymmetric cross odd dipole P1: detected and opposite sign/profile between endpoint & firstpoint
+    cr_ep_p1 = np.mean(acc_cr_ep[1], axis=0)
+    cr_ep_p1_sem = np.std(acc_cr_ep[1], axis=0, ddof=1) / np.sqrt(n_seed)
+    cr_fp_p1 = np.mean(acc_cr_fp[1], axis=0)
+    assert float(np.sqrt(np.sum((cr_ep_p1 / cr_ep_p1_sem) ** 2))) > 3.0
+    assert not np.allclose(mod_cross_wa_ep[1], mod_cross_wa_fp[1], rtol=0.1)
+    chi2_p1_nowa = float(np.sum(((cr_ep_p1 - mod_cross_nowa[1]) / cr_ep_p1_sem) ** 2))
+    chi2_p1_wa = float(np.sum(((cr_ep_p1 - mod_cross_wa_ep[1]) / cr_ep_p1_sem) ** 2))
+    assert chi2_p1_wa < chi2_p1_nowa + 1e-6 or chi2_p1_wa / len(cr_ep_p1) < 2.2
+
+    # 4. Physical parameter recovery: break (T_HI, b_1) degeneracy using P0 + P2 without rebuilding W
+    mps.los = "endpoint"
+    mps.window_which = "auto_1"
+    mps.window_ells = (0, 2, 4)
+    mps.wide_angle = False
+    mps.set_window_matrix(w_auto1)
+    mps._window_stale = False
+    w_obj_id = id(mps._window_matrix_obj)
+
+    def _chi2(theta):
+        t_val, b_val = float(theta[0]), float(theta[1])
+        if t_val <= 0.01 or b_val <= 0.05:
+            return 1e12
+        mps.mean_amp_1 = t_val
+        mps.tracer_bias_1 = b_val
+        pred = mps.model_multipoles["P_ell"]
+        return float(
+            np.sum(((a1_mean[0] - pred[0]) / a1_sem[0]) ** 2)
+            + np.sum(((a1_mean[2] - pred[2]) / a1_sem[2]) ** 2)
+        )
+
+    res = minimize(_chi2, x0=np.array([0.18, 1.0]), method="Nelder-Mead")
+    assert res.success
+    assert id(mps._window_matrix_obj) == w_obj_id  # W never rebuilt!
+    # Fisher 1-sigma uncertainties from finite differences around truth
+    eps = 1e-3
+    J = np.zeros((2 * len(a1_mean[0]), 2), dtype=float)
+    for col, (dt, db) in enumerate(((eps, 0.0), (0.0, eps))):
+        mps.mean_amp_1 = t_hi_true + dt
+        mps.tracer_bias_1 = b1_true + db
+        pp = mps.model_multipoles["P_ell"]
+        mps.mean_amp_1 = t_hi_true - dt
+        mps.tracer_bias_1 = b1_true - db
+        pm = mps.model_multipoles["P_ell"]
+        J[:, col] = np.concatenate(
+            [
+                (pp[0] - pm[0]) / (2 * eps * a1_sem[0]),
+                (pp[2] - pm[2]) / (2 * eps * a1_sem[2]),
+            ]
+        )
+    cov_theta = np.linalg.inv(J.T @ J)
+    sig_t, sig_b = np.sqrt(np.diag(cov_theta))
+    assert (
+        abs(res.x[0] - t_hi_true) < 2.5 * sig_t
+    ), f"T_HI fit {res.x[0]:.4f} vs {t_hi_true} (1sig={sig_t:.4f})"
+    assert (
+        abs(res.x[1] - b1_true) < 2.5 * sig_b
+    ), f"b_1 fit {res.x[1]:.4f} vs {b1_true} (1sig={sig_b:.4f})"
+
+
+def test_worker_protocol_cubes_fallback_and_property_contracts(caplog):
+    """Covers column-parallel workers (use_worker_object=False/True, mesh/cubes/smooth),
+    3D-cubes-only model_multipoles fallback & stale warnings, raw window matrix,
+    property getters/setters, _mas_particle_mass, _inner_mode_scale, and guards."""
+    import meer21cm.multipole as mp_mod
+    from meer21cm.multipole import (
+        init_window_column_worker,
+        run_model_cube_column,
+        run_window_column,
+    )
+    from meer21cm.util import redshift_to_freq
+
+    ndim = (10, 10, 10)
+    blen = (120.0, 120.0, 120.0)
+    wf1 = np.ones(ndim, dtype=float)
+    wf1[0, :, :] = 0.4
+    mps = _make_mps(
+        field_1=np.ones(ndim, dtype="f8"),
+        field_2=np.ones(ndim, dtype="f8"),
+        box_len=blen,
+        weights_field_1=wf1,
+        weights_grid_1=None,
+        tracer_bias_1=1.3,
+        tracer_bias_2=1.8,
+        kaiser_rsd=True,
+        window="mesh",
+        window_ells=(0, 2),
+        n_k_in=10,
+        wide_angle=True,
+        los="endpoint",
+        los_observer=np.array([-60.0, -60.0, 250.0]),
+    )
+    mps.k1dbins = np.linspace(0.05, 0.22, 4)
+    mps.k1dweights = np.ones_like(mps.k_mode, dtype=float)
+    mps.k1dweights[0, 0, 0] = 0.0
+
+    # weights_field_1-only branch (weights_grid_1=None)
+    np.testing.assert_allclose(mps._effective_weights_for_tracer(1), wf1)
+    with pytest.raises(ValueError, match="tracer must be"):
+        mps._effective_weights_for_tracer(3)
+    with pytest.raises(ValueError, match="which must be"):
+        mps._window_weight_pair("bogus")
+    with pytest.raises(ValueError, match="which must be"):
+        mps._model_amp_scale("bogus")
+
+    # model_multipole_power_3d before build logs warning & returns None
+    with caplog.at_level(logging.WARNING, logger="meer21cm.multipole"):
+        assert mps.model_multipole_power_3d(0) is None
+    assert "3D model cubes have not been built" in caplog.text
+
+    # 3D-cubes-only fallback in model_multipoles (no window_matrix built) + stale warnings
+    cubes_ref = mps.run_model_power_3d()
+    res_cubes = mps.model_multipoles
+    assert res_cubes["from_cubes"] is True
+    assert set(res_cubes["P_ell"].keys()) == {0, 2}
+    mps.tracer_bias_1 = 1.6  # marks 3D cubes stale
+    assert mps._model_power_3d_stale is True
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="meer21cm.multipole"):
+        _ = mps.model_multipole_power_3d(0)
+        _ = mps.model_multipoles
+    assert "stale" in caplog.text.lower()
+    mps.tracer_bias_1 = 1.3
+
+    # Serial vs column-parallel worker protocol (use_worker_object=False AND True, with wide_angle=True)
+    mat_ser = mps.run_window_matrix()
+    w_args = mps.get_arg_list_for_window_columns(n_chunks=3)
+    parts_ser = [run_window_column(kw, cols) for kw, cols in w_args]
+    mat_par = mps.accumulate_window_columns(parts_ser)
+    np.testing.assert_allclose(mat_par.matrix, mat_ser.matrix, rtol=1e-12, atol=1e-12)
+
+    # use_worker_object=True for both mesh & cubes (plus uninitialized worker error & bad kind error)
+    saved_worker = mp_mod._WINDOW_WORKER
+    try:
+        mp_mod._WINDOW_WORKER = None
+        with pytest.raises(RuntimeError, match="init_window_column_worker"):
+            run_window_column({"use_worker_object": True, "kind": "mesh"}, [0])
+        init_window_column_worker(mps)
+        wo_parts = [
+            run_window_column({"use_worker_object": True, "kind": "mesh"}, cols)
+            for _, cols in w_args
+        ]
+        mat_wo = mps.accumulate_window_columns(wo_parts)
+        np.testing.assert_allclose(
+            mat_wo.matrix, mat_ser.matrix, rtol=1e-12, atol=1e-12
+        )
+
+        c_args = mps.get_arg_list_for_model_cubes(n_chunks=2)
+        c_wo_parts = [
+            run_model_cube_column({"use_worker_object": True, "kind": "cubes"}, cols)
+            for _, cols in c_args
+        ]
+        cubes_wo = mps.accumulate_model_cubes(c_wo_parts)
+        for ell in (0, 2):
+            np.testing.assert_allclose(
+                cubes_wo[ell], cubes_ref[ell], rtol=1e-12, atol=1e-12
+            )
+        with pytest.raises(ValueError, match="unsupported window kind"):
+            run_window_column({"kind": "invalid"}, [0])
+    finally:
+        mp_mod._WINDOW_WORKER = saved_worker
+
+    # set_window_matrix(raw_ndarray) branch
+    raw_w = np.eye(2 * (len(mps.k1dbins) - 1), 2 * len(mat_ser.k_in))
+    mps.set_window_matrix(raw_w)
+    assert mps._window_matrix_obj is None
+    np.testing.assert_array_equal(mps.window_matrix, raw_w)
+
+    # mean_center_2=True warning on auto_2/cross
+    mps.window_which = "auto_2"
+    mps.mean_center_2 = True
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="meer21cm.multipole"):
+        mps._mesh_operator_kwargs(k_in=mat_ser.k_in)
+    assert "mean_center_2=True" in caplog.text
+    mps.mean_center_2 = False
+
+    # Smooth-window arg list & error guards
+    mps.window_kind = "smooth"
+    s_args = mps.get_arg_list_for_window_columns()
+    assert len(s_args) == 1 and s_args[0][1] == 0
+    with pytest.raises(ValueError, match="smooth window has no mesh columns"):
+        mps._fill_window_columns(columns=[0])
+    with pytest.raises(ValueError, match="mesh-window 3D bake"):
+        mps.run_model_power_3d()
+    with pytest.raises(ValueError, match="mesh-window bake"):
+        mps.get_arg_list_for_model_cubes()
+    mps.window_kind = "mesh"
+
+    # Constructor & setter validation + all property getters
+    with pytest.raises(ValueError, match="window must be"):
+        MultipolePowerSpectrum(
+            field_1=np.ones((4, 4, 4)), box_len=(40, 40, 40), window="bad"
+        )
+    with pytest.raises(ValueError, match="window_which must be"):
+        MultipolePowerSpectrum(
+            field_1=np.ones((4, 4, 4)), box_len=(40, 40, 40), window_which="bad"
+        )
+    with pytest.raises(ValueError, match="window must be"):
+        mps.window_kind = "bad"
+    with pytest.raises(ValueError, match="window_which must be"):
+        mps.window_which = "bad"
+
+    mps.window_ells_in = (0, 2)
+    assert mps.window_ells_in == (0, 2)
+    mps.window_ells_in = None
+    assert mps.beam_n_mu == 4
+    assert mps.beam_n_phi == 1
+    assert mps.beam_at_theory_mode is True
+    assert mps.beam_diag_correction is True
+    assert mps.beam_diag_as_ratio is False
+    assert mps.beam_at_output_mode is False
+    assert mps.beam_ylm is False
+    assert mps.beam_ylm_lmax == 2
+    assert mps.window_taper_axes == ()
+    assert mps.n_k_in == 10
+    assert mps.theory_nmu == 64
+    mps.theory_nmu = 32
+    assert mps.theory_nmu == 32
+    mps.n_k_in = 8
+    assert mps.n_k_in == 8
+
+    # Lightcone MultipolePowerSpectrum(init_box_from_map_data=True):
+    # exercises _window_mode_scale(cross), _inner_mode_scale(has_resol=True), and _mas_particle_mass
+    nu = np.linspace(redshift_to_freq(0.58), redshift_to_freq(0.46), 10)
+    mps_lc = MultipolePowerSpectrum(
+        nu=nu,
+        ra_range=(145.0, 155.0),
+        dec_range=(-4.0, 4.0),
+        hp_nside=32,
+        downres_factor_transverse=2.5,
+        downres_factor_radial=2.5,
+        box_buffkick=60.0,
+        flat_sky=False,
+        precision=True,
+        init_box_from_map_data=True,
+    )
+    assert mps_lc.box_ndim is not None and len(mps_lc.box_ndim) == 3
+    mps_lc.has_resol = True
+    s_a1 = mps_lc._window_mode_scale("auto_1")
+    s_cr = mps_lc._window_mode_scale("cross")
+    assert s_a1 is not None and s_cr is not None
+    np.testing.assert_allclose(s_cr, np.sqrt(np.clip(s_a1, 0.0, None)), rtol=1e-14)
+    w_mas2 = fourier_window_for_assignment(mps_lc.box_ndim, mps_lc.grid_scheme) ** 2
+    np.testing.assert_allclose(mps_lc._inner_mode_scale(), w_mas2 * s_a1, rtol=1e-14)
+
+    # _mas_particle_mass: uniform w_HI -> None; non-uniform w_HI -> 1D array of n_cell
+    mps_lc.w_HI = mps_lc.W_HI.astype(float)
+    assert mps_lc._mas_particle_mass() is None
+    w_nonunif = (
+        mps_lc.W_HI.astype(float) * np.linspace(0.5, 1.5, mps_lc.nu.size)[None, :]
+    )
+    mps_lc.w_HI = w_nonunif
+    pmass = mps_lc._mas_particle_mass()
+    assert pmass is not None and pmass.shape == (mps_lc.pix_coor_in_box.shape[0],)
+    # Missing k1dbins guard
+    with pytest.raises(ValueError, match="k1dbins is required"):
+        mps_lc._resolve_k_in()
+
+    # field_1=None + box_ndim init, unbuilt model_multipoles -> None,
+    # and from_power_spectrum explicit los + field_mean_1 forwarding
+    mps_empty = MultipolePowerSpectrum(box_ndim=(4, 4, 4), box_len=(40.0, 40.0, 40.0))
+    assert mps_empty.field_1.shape == (4, 4, 4)
+    assert mps_empty.model_multipoles is None
+    mps_empty.field_mean_1 = 2.5
+    mps_copy = MultipolePowerSpectrum.from_power_spectrum(mps_empty, los="firstpoint")
+    assert mps_copy.los == "firstpoint"
+    assert mps_copy.field_mean_1 == pytest.approx(2.5)
 
 
 def test_get_arg_list_calls_mesh_operator_kwargs_once(monkeypatch):

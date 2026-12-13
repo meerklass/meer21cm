@@ -259,3 +259,27 @@ def test_windowed_model_apply_uses_ells_in_after_resum():
     assert out["window_applied"]
     assert tuple(out["ells"]) == (0, 2)
     assert set(out["P_ell"]) == {0, 2}
+
+
+def test_wide_angle_default_odd_ells_and_guards():
+    """ells_out=None auto-proposes odd poles; invalid wide-angle arguments raise."""
+    k = np.linspace(0.05, 0.25, 8)
+    m_auto = power_spectrum_odd_wide_angle_matrix(
+        k, ells_in=(0, 2), ells_out=None, d=250.0, los="firstpoint"
+    )
+    m_exp = power_spectrum_odd_wide_angle_matrix(
+        k, ells_in=(0, 2), ells_out=(0, 1, 2, 3), d=250.0, los="firstpoint"
+    )
+    np.testing.assert_allclose(m_auto, m_exp, rtol=1e-15, atol=1e-15)
+
+    assert propose_odd_wa_ells((1, 3)) == ()
+    with pytest.raises(ValueError, match="order 1"):
+        propose_odd_wa_ells((0, 2), wa_order=2)
+    with pytest.raises(ValueError, match="length >= 3"):
+        power_spectrum_odd_wide_angle_matrix(np.array([0.1, 0.2]), ells_in=(0, 2))
+    with pytest.raises(ValueError, match="even"):
+        power_spectrum_odd_wide_angle_matrix(k, ells_in=(0, 1))
+    with pytest.raises(ValueError, match="firstpoint"):
+        power_spectrum_odd_wide_angle_matrix(k, ells_in=(0, 2), los="global")
+    with pytest.raises(ValueError, match="nonzero"):
+        power_spectrum_odd_wide_angle_matrix(k, ells_in=(0, 2), d=0.0)

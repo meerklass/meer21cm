@@ -1582,3 +1582,108 @@ def test_power_kmu_on_grid_preserves_3d_caches_and_matches_power_kmu():
     model.nu = np.array([800e6, 850e6])
     assert model._H_z_true is None
     assert model.H_z_true != hz_1
+
+
+def test_configure_k1d_bins_and_overlapping_bin_fallback():
+    """configure_k1d_bins Nyquist cut, overlapping bin_3d_to_1d fallback, and no-RSD power_kmu_on_grid."""
+    from meer21cm.estimator import FieldPowerSpectrum
+    from meer21cm.power_ops import (
+        bin_3d_to_1d,
+        configure_k1d_bins,
+        rfft_mode_multiplicity,
+    )
+
+    # 1. configure_k1d_bins on an anisotropic rectangular box
+    fps = FieldPowerSpectrum(
+        np.ones((12, 16, 10), dtype="f8"),
+        [120.0, 200.0, 80.0],
+        los="global",
+        _skip_specification=True,
+    )
+    configure_k1d_bins(fps, n_bins=8, kmax_frac=0.5, k_lo_floor=0.01)
+    assert fps.k1dweights[0, 0, 0] == 0.0
+    k_nyq = np.asarray(fps.k_nyquist, dtype=float)
+    kx, ky, kz = [np.abs(v) for v in fps.k_vec]
+    expected_mask = (
+        (kx[:, None, None] <= 0.5 * k_nyq[0])
+        & (ky[None, :, None] <= 0.5 * k_nyq[1])
+        & (kz[None, None, :] <= 0.5 * k_nyq[2])
+    ).astype(float)
+    expected_mask[0, 0, 0] = 0.0
+    np.testing.assert_array_equal(fps.k1dweights, expected_mask)
+    assert len(fps.k1dbins) == 9
+    k_kept = fps.k_mode[fps.k1dweights > 0]
+    assert fps.k1dbins[0] == pytest.approx(max(0.01, float(k_kept.min())))
+    assert fps.k1dbins[-1] <= 0.5 * float(k_nyq.min()) + 1e-12
+
+    # 2. bin_3d_to_1d non-monotonic / overlapping bin-edge fallback (vectorize & error combinations)
+    rng = np.random.default_rng(202)
+    k = np.array([0.02, 0.08, 0.12, 0.18, 0.22, 0.28, 0.32, 0.40]).reshape(2, 4)
+    w = np.array([1.0, 2.0, 0.5, 3.0, 1.5, 0.0, 2.5, 1.0]).reshape(2, 4)
+    edges = np.array(
+        [0.05, 0.25, 0.10, 0.35]
+    )  # non-monotonic: bin 1 is [0.25, 0.10) empty, bin 2 [0.10, 0.35) overlaps bin 0
+    ps1 = rng.normal(size=(2, 4))
+    psv = rng.normal(size=(3, 2, 4))
+    for arr, vec in ((ps1, False), (psv, True)):
+        p_out, k_eff, nm = bin_3d_to_1d(
+            arr, k, edges, weights=w, error=False, vectorize=vec
+        )
+        p_err_val, err_out, k_eff2, nm2 = bin_3d_to_1d(
+            arr, k, edges, weights=w, error=True, vectorize=vec
+        )
+        np.testing.assert_allclose(p_out, p_err_val, equal_nan=True)
+        np.testing.assert_allclose(k_eff, k_eff2, equal_nan=True)
+        np.testing.assert_array_equal(nm, nm2)
+        # Verify bin 0 ([0.05, 0.25)) and bin 2 ([0.10, 0.35)) match exact weighted averages
+        assert nm[1] == 0 and np.isnan(k_eff[1])
+        m2 = (k >= 0.10) & (k < 0.35)
+        w2 = w[m2]
+        assert k_eff[2] == pytest.approx(float(np.sum(k[m2] * w2) / np.sum(w2)))
+        if not vec:
+            mean2 = float(np.sum(arr[m2] * w2) / np.sum(w2))
+            assert p_out[2] == pytest.approx(mean2)
+            expected_err2 = float(
+                np.sqrt(
+                    np.sum(((arr[m2] - mean2) ** 2) * (w2**2)) / (np.sum(w2) ** 2)
+                )
+            )
+            assert err_out[2] == pytest.approx(expected_err2)
+        else:
+            for r in range(arr.shape[0]):
+                mean2 = float(np.sum(arr[r][m2] * w2) / np.sum(w2))
+                assert p_out[r, 2] == pytest.approx(mean2)
+
+    with pytest.raises(ValueError, match="positive integers"):
+        rfft_mode_multiplicity(())
+
+    # 3. ModelPowerSpectrum.power_kmu_on_grid(kaiser_rsd=False) for auto_2 & cross + guards
+    mod = ModelPowerSpectrum(
+        kmode=np.geomspace(0.05, 0.3, 12).reshape(2, 3, 2),
+        mumode=np.linspace(-1, 1, 12).reshape(2, 3, 2),
+        tracer_bias_1=1.3,
+        tracer_bias_2=2.1,
+        cross_coeff=0.8,
+        mean_amp_1=2.0,
+        mean_amp_2=0.5,
+        kaiser_rsd=False,
+    )
+    k_in = np.geomspace(0.05, 0.3, 5)
+    mu = np.array([-0.8, 0.0, 0.8])
+    pm = np.asarray(
+        mod.matter_power_spectrum_fnc(k_in.astype(mod.real_dtype)), dtype=float
+    )
+    p_a2 = mod.power_kmu_on_grid(k_in, mu, which="auto_2", include_mean_amp=True)
+    p_cr = mod.power_kmu_on_grid(k_in, mu, which="cross", include_mean_amp=True)
+    ones_mu = np.ones((1, mu.size), dtype=float)
+    np.testing.assert_allclose(
+        p_a2, (2.1**2 * 0.5**2) * pm[:, None] * ones_mu, rtol=1e-13
+    )
+    np.testing.assert_allclose(
+        p_cr, (0.8 * 1.3 * 2.1 * 2.0 * 0.5) * pm[:, None] * ones_mu, rtol=1e-13
+    )
+    with pytest.raises(ValueError, match="which must be"):
+        mod.power_kmu_on_grid(k_in, mu, which="bogus")
+    mod.tracer_bias_2 = None
+    with pytest.raises(ValueError, match="tracer_bias_2"):
+        mod.power_kmu_on_grid(k_in, mu, which="auto_2")

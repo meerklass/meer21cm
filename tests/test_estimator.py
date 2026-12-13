@@ -591,3 +591,75 @@ def test_standalone_field_power_spectrum_weights_invalidation_and_dc_mode():
     for ell in (1, 2, 3, 4):
         p3d = fps.multipole_power_3d(ell, which="cross")
         assert float(p3d[0, 0, 0]) == 0.0
+
+
+def test_global_los_multipole_3d_auto2_cross_and_origin_degeneracy():
+    """Global-LOS multipole_power_3d matches auto_power_3d_2/cross_power_3d Legendre projection,
+    box-center observer falls back to +z, and invalid tracer/which/los guards raise."""
+    from scipy.special import eval_legendre
+
+    rng = np.random.default_rng(42)
+    shape = (8, 8, 8)
+    box_len = np.array([100.0, 100.0, 100.0])
+    f1 = rng.normal(size=shape)
+    f2 = rng.normal(size=shape)
+    fps = FieldPowerSpectrum(
+        f1,
+        box_len,
+        field_2=f2,
+        los="global",
+        _skip_specification=True,
+    )
+    mu = fps.mu_mode
+    for ell in (0, 2, 4):
+        fac = (2 * ell + 1) * eval_legendre(ell, mu)
+        np.testing.assert_allclose(
+            fps.multipole_power_3d(ell, which="auto_2"),
+            fps.auto_power_3d_2 * fac,
+            rtol=1e-13,
+            atol=1e-10,
+        )
+        np.testing.assert_allclose(
+            fps.multipole_power_3d(ell, which="cross"),
+            fps.cross_power_3d * fac,
+            rtol=1e-13,
+            atol=1e-10,
+        )
+
+    # Box-center observer degeneracy: vec = 0.5*box_len + obs == 0 -> fallback to +z
+    fps_deg = FieldPowerSpectrum(
+        f1,
+        box_len,
+        los="endpoint",
+        los_observer=-0.5 * box_len,
+        _skip_specification=True,
+    )
+    np.testing.assert_array_equal(fps_deg._los_nref(), np.array([0.0, 0.0, 1.0]))
+
+    # Missing field_2 and invalid argument guards
+    fps_no2 = FieldPowerSpectrum(f1, box_len, los="global", _skip_specification=True)
+    for which in ("auto_2", "cross"):
+        with pytest.raises(ValueError, match="field_2 is None"):
+            fps_no2.multipole_power_3d(0, which=which)
+    with pytest.raises(ValueError, match="which must be"):
+        fps_no2.multipole_power_3d(0, which="bogus")
+    with pytest.raises(ValueError, match="field_2 is None"):
+        fps_no2._weighted_real_field(2)
+    with pytest.raises(ValueError, match="tracer must be"):
+        fps_no2._weighted_real_field(3)
+    with pytest.raises(ValueError, match="field_2 is None"):
+        fps_no2._fourier_field_tracer(2)
+    with pytest.raises(ValueError, match="tracer must be"):
+        fps_no2._fourier_field_tracer(3)
+    with pytest.raises(ValueError, match="which must be"):
+        fps_no2._renorm_for_which("bogus")
+    fps_no2.los = "endpoint"
+    fps_no2.los_observer = (0.0, 0.0, 500.0)
+    for which in ("auto_2", "cross"):
+        with pytest.raises(ValueError, match="field_2 is None"):
+            fps_no2.multipole_power_3d(2, which=which)
+    with pytest.raises(ValueError, match="which must be"):
+        fps_no2.multipole_power_3d(2, which="bogus")
+    fps_no2.los = "bogus"
+    with pytest.raises(ValueError, match="Unhandled los"):
+        fps_no2.multipole_power_3d(0)

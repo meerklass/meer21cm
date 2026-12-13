@@ -1,6 +1,7 @@
 """Tests for real spherical harmonics and LOS unit vectors."""
 
 import numpy as np
+import pytest
 from scipy.special import eval_legendre
 
 from meer21cm.spherical import (
@@ -126,3 +127,35 @@ def test_real_gaunt_expansion_identity_and_symmetry():
     assert len(needed_LM) == 1 + 5 + 9 + 13 + 17
     assert all(L % 2 == 0 for L, _ in needed_LM)
     assert (4, 0, 4) in grouped
+
+
+def test_sympy_vs_scipy_ylm_parity_and_gaunt_selection_rules():
+    """Explicit sympy vs scipy Y_lm match to <1e-13; forbidden Gaunt triples vanish."""
+    from meer21cm.spherical import _real_gaunt_block, real_gaunt, real_gaunt_expansion
+
+    rng = np.random.default_rng(77)
+    n = rng.normal(size=(3, 128))
+    n /= np.linalg.norm(n, axis=0, keepdims=True)
+    x, y, z = n
+
+    for ell in range(5):
+        for m in range(-ell, ell + 1):
+            y_sp = np.broadcast_to(
+                np.asarray(get_real_Ylm(ell, m, modules="sympy")(x, y, z), dtype=float),
+                x.shape,
+            )
+            y_sc = np.broadcast_to(
+                np.asarray(get_real_Ylm(ell, m, modules="scipy")(x, y, z), dtype=float),
+                x.shape,
+            )
+            np.testing.assert_allclose(y_sp, y_sc, rtol=1e-13, atol=1e-13)
+
+    # Triangle-, parity-, and m-violating triples must return exact 0.0
+    assert real_gaunt(0, 0, 0, 0, 2, 0) == 0.0
+    assert real_gaunt(1, 0, 1, 0, 1, 0) == 0.0
+    assert real_gaunt(2, 0, 2, 0, 2, 1) == 0.0
+
+    with pytest.raises(ValueError, match="non-negative"):
+        _real_gaunt_block(-1, 0)
+    with pytest.raises(ValueError, match=r"\|m\| <= ell"):
+        real_gaunt_expansion(1, 2, 0, 0)

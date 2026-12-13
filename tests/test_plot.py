@@ -413,3 +413,23 @@ def test_plot_discrete_shell_window_matrix():
     with pytest.raises(ValueError, match="mat.matrix shape"):
         plot_discrete_shell_window_matrix(bad)
     plt.close("all")
+
+
+def test_plot_discrete_shell_window_matrix_1d_grids():
+    """1xN and Nx1 multipole grids reshape matplotlib axes cleanly to 2D."""
+    plt.switch_backend("Agg")
+    mat_1x3 = _tiny_discrete_shell_mat(ells=(0,), n_out=2, n_in=4)
+    mat_1x3.ells_out = (0,)
+    mat_1x3.ells_in = (0, 2, 4)
+    mat_1x3.matrix = np.zeros((2, 12))
+    fig, axes = plot_discrete_shell_window_matrix(mat_1x3)
+    assert axes.shape == (1, 3)
+    plt.close(fig)
+
+    mat_3x1 = _tiny_discrete_shell_mat(ells=(0, 2, 4), n_out=2, n_in=4)
+    mat_3x1.ells_out = (0, 2, 4)
+    mat_3x1.ells_in = (0,)
+    mat_3x1.matrix = np.zeros((6, 4))
+    fig, axes = plot_discrete_shell_window_matrix(mat_3x1)
+    assert axes.shape == (3, 1)
+    plt.close(fig)

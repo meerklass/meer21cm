@@ -1529,3 +1529,309 @@ def test_discrete_shell_identity_thin_box_tilted_los_kaiser():
         assert (
             float(np.nanmedian(rel)) < 3.0e-3
         ), f"ell={ell}: med rel={np.nanmedian(rel):.4e}"
+
+
+def test_smooth_wide_angle_and_discrete_hankel_physics():
+    """Physical laws of the smooth window formalism:
+    1) Discrete Hankel Parseval identity Q_0(0) == 1 to machine precision;
+    2) continuous_window_response_blocks discrete-Hankel path & guards;
+    3) Smooth O(1/d) wide-angle scaling, endpoint == -firstpoint odd parity,
+       d -> inf convergence, mode_scale / W_zero / box_volume forwarding across
+       predict_windowed_multipoles, WindowedMultipoleModel, and SmoothWindowEstimator.
+    """
+    from meer21cm.grid import fourier_window_for_assignment
+    from meer21cm.multipole import (
+        MultipolePowerSpectrum,
+        predict_windowed_multipoles,
+    )
+    from meer21cm.power_ops import (
+        bin_3d_to_1d,
+        power_weights_renorm,
+        rfft_mode_multiplicity,
+    )
+    from meer21cm.window import (
+        continuous_window_response_blocks,
+        discrete_window_power_to_correlation,
+        window_zero_mode_power,
+    )
+
+    # --- Part A: Exact Parseval normalization Q_0(0) == 1 via discrete Hankel ---
+    box_ndim = (16, 16, 16)
+    box_len = (200.0, 200.0, 200.0)
+    V = float(np.prod(box_len))
+    resol = np.asarray(box_len) / np.asarray(box_ndim)
+    coords = [
+        (np.arange(n) + 0.5) * r - 0.5 * L for n, r, L in zip(box_ndim, resol, box_len)
+    ]
+    xx, yy, zz = np.meshgrid(*coords, indexing="ij")
+    w = np.exp(-0.5 * (xx**2 / 55.0**2 + yy**2 / 50.0**2 + zz**2 / 40.0**2))
+
+    # Full-grid Fourier power of w with R = 1/mean(w^2) and exact rFFT mode multiplicities
+    w_tilde = np.fft.rfftn(w, norm="forward")
+    R = float(power_weights_renorm(w, w))
+    p0_3d = V * R * (np.abs(w_tilde) ** 2)
+    mult = rfft_mode_multiplicity(box_ndim)
+    fps = FieldPowerSpectrum(
+        w,
+        box_len,
+        los="endpoint",
+        los_observer=np.array([-100.0, -100.0, 900.0]),
+        _skip_specification=True,
+    )
+    k_mode = np.asarray(fps.k_mode, dtype=float)
+    k_pos = k_mode[k_mode > 0]
+    edges = np.linspace(float(k_pos.min()) * 0.99, float(k_pos.max()) * 1.001, 40)
+    mult_pos = 2.0 * rfft_mode_multiplicity(box_ndim, exclude_dc=True)
+    w0_k, k_win, _ = bin_3d_to_1d(p0_3d, k_mode, edges, weights=mult_pos)
+    bin_idx = np.digitize(k_mode.ravel(), edges) - 1
+    in_range = (bin_idx >= 0) & (bin_idx < len(edges) - 1) & (mult_pos.ravel() > 0)
+    nmodes_full = np.bincount(
+        bin_idx[in_range], weights=mult_pos.ravel()[in_range], minlength=len(edges) - 1
+    )
+    w_zero = window_zero_mode_power(w, V)
+    # Also exercise weights_grid & zero-weight guard on window_zero_mode_power
+    assert window_zero_mode_power(w, V, weights_grid=np.ones_like(w)) == pytest.approx(
+        w_zero, rel=1e-14
+    )
+    assert window_zero_mode_power(np.zeros_like(w), V) == 0.0
+
+    q_zero = discrete_window_power_to_correlation(
+        k_win,
+        {0: w0_k, 2: np.zeros_like(w0_k)},
+        sep=np.array([0.0, 20.0]),
+        nmodes=nmodes_full,
+        box_volume=V,
+        W_zero=w_zero,
+    )
+    # Exact Parseval's theorem: Q_0(s=0) = (1/V)[W(0) + sum_{k>0} n_k W_0(k)] == 1.0
+    assert float(q_zero[0][0]) == pytest.approx(1.0, rel=1e-13, abs=1e-13)
+    assert float(q_zero[2][0]) == pytest.approx(0.0, abs=1e-14)
+    # Edge/guard paths of discrete_window_power_to_correlation
+    q_empty = discrete_window_power_to_correlation(
+        np.array([0.0]),
+        {0: np.array([1.0]), 2: np.array([1.0])},
+        np.array([1.0]),
+        nmodes=np.array([0.0]),
+        box_volume=V,
+        W_zero=w_zero,
+    )
+    assert q_empty[0][0] == pytest.approx(w_zero / V) and q_empty[2][0] == 0.0
+    q_nan = discrete_window_power_to_correlation(
+        np.array([0.1]),
+        {0: np.array([np.nan])},
+        np.array([1.0]),
+        nmodes=np.array([4.0]),
+        box_volume=V,
+        W_zero=w_zero,
+    )
+    assert q_nan[0][0] == pytest.approx(w_zero / V)
+    with pytest.raises(ValueError, match="box_volume"):
+        discrete_window_power_to_correlation(k_win, {0: w0_k}, [0.0], nmodes_full, 0.0)
+    with pytest.raises(ValueError, match="nmodes"):
+        discrete_window_power_to_correlation(
+            k_win, {0: w0_k}, [0.0], nmodes_full[:2], V
+        )
+
+    # continuous_window_response_blocks with discrete Hankel (nmodes + box_volume)
+    k_eval = np.geomspace(0.04, 0.20, 12)
+    k_in = np.geomspace(0.02, 0.25, 16)
+    blocks_disc = continuous_window_response_blocks(
+        k_win,
+        {0: w0_k},
+        k_eval=k_eval,
+        k_in=k_in,
+        ells_out=(0, 2),
+        ells_in=(0, 2),
+        n_fftlog=128,
+        nmodes=nmodes_full,
+        box_volume=V,
+    )
+    assert set(blocks_disc.keys()) == {(0, 0), (0, 2), (2, 0), (2, 2)}
+    assert all(np.all(np.isfinite(b)) for b in blocks_disc.values())
+    assert np.max(np.abs(blocks_disc[(0, 0)])) > 0.0
+
+    # --- Part B: Smooth wide-angle physics across WindowedMultipoleModel, SmoothWindowEstimator, predict_windowed_multipoles ---
+    # Observer along +x so mu = k_x/|k| is symmetric under +-mu on the rFFT half-grid
+    # (P_1(wide_angle=False) == 0 identically, isolating the pure O(1/d) wide-angle dipole).
+    mps = MultipolePowerSpectrum(
+        field_1=w,
+        box_len=box_len,
+        weights_grid_1=w,
+        los="endpoint",
+        los_observer=np.array([900.0, -100.0, -100.0]),
+        kaiser_rsd=True,
+        tracer_bias_1=1.4,
+        window="smooth",
+    )
+    mps.k1dbins = np.linspace(0.04, 0.20, 5)
+    mps.k1dweights = np.ones_like(mps.k_mode, dtype=float)
+    mps.k1dweights[0, 0, 0] = 0.0
+    shell = mps.multipole_bin_index_map(k1dbins=mps.k1dbins, k1dweights=mps.k1dweights)
+
+    # 1) SmoothWindowEstimator.from_power_spectrum(wide_angle=True) auto-infers wa_d = ||origin + L/2||
+    mps._box_origin = np.array([-100.0, -100.0, 900.0])
+    swe_wa = SmoothWindowEstimator.from_power_spectrum(
+        mps, tracer="hi", ells=(0, 1, 2), wide_angle=True
+    )
+    expected_d = float(np.linalg.norm(mps._box_origin + 0.5 * np.asarray(box_len)))
+    assert swe_wa.wa_d == pytest.approx(expected_d, rel=1e-14)
+    # Scalar and short box_origin padding branches
+    mps._box_origin = np.array([500.0])
+    swe_scalar = SmoothWindowEstimator.from_power_spectrum(
+        mps, tracer="hi", ells=(0, 2), wide_angle=True
+    )
+    assert swe_scalar.wa_d == pytest.approx(
+        float(np.linalg.norm(np.full(3, 500.0) + 0.5 * np.asarray(box_len)))
+    )
+    mps._box_origin = np.array([100.0, 200.0])
+    swe_pad = SmoothWindowEstimator.from_power_spectrum(
+        mps, tracer="hi", ells=(0, 2), wide_angle=True
+    )
+    assert swe_pad.wa_d == pytest.approx(
+        float(np.linalg.norm(np.array([100.0, 200.0, 0.0]) + 0.5 * np.asarray(box_len)))
+    )
+    # zero_mode_window_power for gal, cross, and missing-weights branches
+    swe_gal = SmoothWindowEstimator(
+        box_len=box_len, k1dbins_out=mps.k1dbins, tracer="gal", weights_hi=w
+    )
+    assert swe_gal.zero_mode_window_power() > 0.0
+    swe_cross = SmoothWindowEstimator(
+        box_len=box_len, k1dbins_out=mps.k1dbins, tracer="cross", weights_hi=w
+    )
+    assert swe_cross.zero_mode_window_power() > 0.0
+    swe_none_hi = SmoothWindowEstimator(
+        box_len=box_len, k1dbins_out=mps.k1dbins, tracer="hi"
+    )
+    assert swe_none_hi.zero_mode_window_power() == 0.0
+    swe_none_gal = SmoothWindowEstimator(
+        box_len=box_len, k1dbins_out=mps.k1dbins, tracer="gal"
+    )
+    assert swe_none_gal.zero_mode_window_power() == 0.0
+
+    # 2) Exact 1/d scaling, endpoint == -firstpoint odd parity, d -> inf convergence
+    #    in predict_windowed_multipoles(continuous="identity" & "smooth", wide_angle=True)
+    res_fp_d1 = predict_windowed_multipoles(
+        mps,
+        ells=(0, 1, 2),
+        continuous="identity",
+        k_in=k_in,
+        wide_angle=True,
+        wa_d=500.0,
+        wa_los="firstpoint",
+        n_k_eval=64,
+    )
+    res_fp_d2 = predict_windowed_multipoles(
+        mps,
+        ells=(0, 1, 2),
+        continuous="identity",
+        k_in=k_in,
+        wide_angle=True,
+        wa_d=1000.0,
+        wa_los="firstpoint",
+        n_k_eval=64,
+    )
+    res_ep_d1 = predict_windowed_multipoles(
+        mps,
+        ells=(0, 1, 2),
+        continuous="identity",
+        k_in=k_in,
+        wide_angle=True,
+        wa_d=500.0,
+        wa_los="endpoint",
+        n_k_eval=64,
+    )
+    res_nowa = predict_windowed_multipoles(
+        mps,
+        ells=(0, 1, 2),
+        continuous="identity",
+        k_in=k_in,
+        wide_angle=False,
+        n_k_eval=64,
+    )
+    # Odd dipole scales strictly as 1/d to machine precision
+    assert np.max(np.abs(res_fp_d1["P_ell"][1])) > 0.0
+    np.testing.assert_allclose(
+        res_fp_d1["P_ell"][1], 2.0 * res_fp_d2["P_ell"][1], rtol=1e-12, atol=1e-12
+    )
+    # Endpoint negates firstpoint odd dipole exactly
+    np.testing.assert_allclose(
+        res_ep_d1["P_ell"][1], -res_fp_d1["P_ell"][1], rtol=1e-12, atol=1e-12
+    )
+    # Large d -> wa=False on even & odd poles
+    res_far = predict_windowed_multipoles(
+        mps,
+        ells=(0, 1, 2),
+        continuous="identity",
+        k_in=k_in,
+        wide_angle=True,
+        wa_d=1.0e12,
+        n_k_eval=64,
+    )
+    np.testing.assert_allclose(
+        res_far["P_ell"][0], res_nowa["P_ell"][0], rtol=1e-10, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        res_far["P_ell"][1], 0.0, atol=1e-6 * np.max(np.abs(res_fp_d1["P_ell"][1]))
+    )
+
+    # Smooth path with wide_angle=True, float W_zero, box_volume, mode_scale, and theory_scale
+    w_mas2 = fourier_window_for_assignment(box_ndim, "cic") ** 2
+    res_sm = predict_windowed_multipoles(
+        mps,
+        ells=(0, 1, 2),
+        continuous="smooth",
+        k_in=k_in,
+        wide_angle=True,
+        wa_d=600.0,
+        wa_los="endpoint",
+        W_zero=float(w_zero),
+        box_volume=V,
+        mode_scale=w_mas2,
+        theory_scale=np.full_like(k_in, 1.5),
+        n_fftlog=128,
+        n_k_eval=64,
+        n_window_bins=40,
+        los_observer=np.array([-100.0, -100.0, 900.0]),
+    )
+    assert res_sm["W_zero"] == pytest.approx(float(w_zero))
+    assert np.all(np.isfinite(res_sm["P_ell"][0]))
+    assert np.max(np.abs(res_sm["P_ell"][1])) > 0.0
+
+    # Validation guards on predict_windowed_multipoles and WindowedMultipoleModel.build_window_matrix_from_shell
+    with pytest.raises(ValueError, match="continuous"):
+        predict_windowed_multipoles(mps, continuous="bogus")
+    with pytest.raises(ValueError, match="even output"):
+        predict_windowed_multipoles(
+            mps, ells=(1,), continuous="identity", wide_angle=True, wa_d=500.0
+        )
+    with pytest.raises(ValueError, match="wa_d"):
+        predict_windowed_multipoles(
+            mps, ells=(0, 2), continuous="identity", wide_angle=True
+        )
+    with pytest.raises(ValueError, match="theory_scale"):
+        predict_windowed_multipoles(
+            mps, ells=(0, 2), continuous="identity", k_in=k_in, theory_scale=np.ones(3)
+        )
+
+    wmm = _windowed_model()
+    mat_wa = wmm.build_window_matrix_from_shell(
+        shell,
+        k_win,
+        {0: w0_k},
+        k_in=k_in,
+        ells=(0, 1, 2),
+        wide_angle=True,
+        wa_d=500.0,
+        continuous="identity",
+        n_k_eval=32,
+    )
+    assert mat_wa.ells_in == (0, 2)
+    assert mat_wa.ells_out == (0, 1, 2)
+    with pytest.raises(ValueError, match="even output"):
+        wmm.build_window_matrix_from_shell(
+            shell, k_win, {0: w0_k}, k_in=k_in, ells=(1,), wide_angle=True, wa_d=500.0
+        )
+    with pytest.raises(ValueError, match="wa_d"):
+        wmm.build_window_matrix_from_shell(
+            shell, k_win, {0: w0_k}, k_in=k_in, ells=(0, 2), wide_angle=True
+        )
