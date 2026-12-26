@@ -904,10 +904,16 @@ def _resolve_cleaned_data(
 
 
 def _weighted_channel_mean(cube, map_weights):
-    """Per-channel weighted sky mean, zero for channels with zero total weight."""
+    """Per-channel weighted sky mean, zero for channels with zero total weight.
+
+    Supports both 3D WCS ``(nx, ny, n_freq)`` and 2D HEALPix
+    ``(n_pix, n_freq)`` cubes with the frequency axis last.
+    """
+    cube_arr = np.asarray(cube, dtype=float)
     weights = np.asarray(map_weights, dtype=float)
-    weight_sum = np.sum(weights, axis=(0, 1))
-    weighted_sum = np.sum(weights * cube, axis=(0, 1))
+    spatial_axes = tuple(range(cube_arr.ndim - 1))
+    weight_sum = np.sum(weights, axis=spatial_axes)
+    weighted_sum = np.sum(weights * cube_arr, axis=spatial_axes)
     return np.divide(
         weighted_sum,
         weight_sum,
@@ -935,10 +941,13 @@ def apply_cleaning_matrix(
     ``NaN`` entries are zeroed before projection so flagged channels do not
     propagate ``NaN`` across the cube.
 
+    Supports both 3D WCS ``(nx, ny, n_freq)`` and 2D HEALPix
+    ``(n_pix, n_freq)`` cubes.
+
     Parameters
     ----------
     mock_data: np.ndarray
-        Mock sky cube, shape ``(nx, ny, n_freq)``.
+        Mock sky cube, shape ``(nx, ny, n_freq)`` or ``(n_pix, n_freq)``.
     uncleaned_data: np.ndarray
         Data cube added to the mock when ``project_combined`` is True.
     cleaning_matrix: np.ndarray
@@ -953,7 +962,7 @@ def apply_cleaning_matrix(
     Returns
     -------
     np.ndarray
-        Cleaned cube, shape ``(nx, ny, n_freq)``.
+        Cleaned cube, same shape as input cube.
     """
     array_to_clean = (
         np.asarray(uncleaned_data, dtype=float) + np.asarray(mock_data, dtype=float)
@@ -964,7 +973,8 @@ def apply_cleaning_matrix(
         array_to_clean = np.where(np.isnan(array_to_clean), 0.0, array_to_clean)
     if mean_center_map:
         data_mean = _weighted_channel_mean(array_to_clean, map_weights)
-        array_to_clean = array_to_clean - data_mean[None, None, :]
+        broadcast = (None,) * (array_to_clean.ndim - 1) + (slice(None),)
+        array_to_clean = array_to_clean - data_mean[broadcast]
     return array_to_clean @ np.asarray(cleaning_matrix).T
 
 
@@ -1716,31 +1726,486 @@ def radial_transfer(
     ).transfer(k)
 
 
-class RadialTransferFunction:
+def paint_galaxy_fkp_cube(
+    ra: ArrayLike,
+    dec: ArrayLike,
+    redshift: ArrayLike,
+    wproj,
+    nu: ArrayLike,
+    shape: tuple[int, int, int],
+    *,
+    weights: ArrayLike | None = None,
+    random_counts: ArrayLike | None = None,
+    centre_pixels: bool = True,
+) -> NDArray[np.floating]:
     r"""
-    Radial (frequency-axis) transfer of the map-making operator.
+    Paint a galaxy catalogue onto a 3D WCS sky cube and optionally subtract randoms.
 
-    The data chain along the line of sight is
-
-    1. the rectangular box is sampled on the voxel grid of spacing
-       ``dchi_vox``;
-    2. every voxel is assigned to the channel whose comoving interval
-       contains it, and the channel value is the mean of those voxels;
-    3. the channel-centre values are linearly interpolated onto the uniform
-       comoving grid ``chi_u``;
-    4. a taper is applied and the finite-aperture DFT is taken.
-
-    This operator is linear but is *not* a convolution (the comoving channel
-    width changes across the band and the interpolation phase drifts), so its
-    window is measured rather than approximated: a unit plane wave
-    :math:`e^{ik\chi}` is pushed through the identical chain and
+    Computes the weighted galaxy count cube :math:`D_m` using nearest-grid-point
+    assignment matching :class:`meer21cm.stack.Stacking`, and when
+    ``random_counts`` :math:`R` is provided returns the footprint-matched
+    fluctuation cube
 
     .. math::
 
-        |T(k)|^2 = \left| \tilde T_{\rm out}(k) / \tilde T_{\rm in}(k) \right|^2
+        g_m = D_m - \alpha_m\, R,
+        \qquad
+        \alpha_m = \frac{\sum D_m}{\sum R}.
 
-    is the power response used by
-    :class:`meer21cm.los.LineOfSightPowerSpectrum`.
+    Parameters
+    ----------
+    ra, dec, redshift : ArrayLike
+        Galaxy sky coordinates in degrees and redshifts.
+    wproj : astropy.wcs.WCS
+        WCS projection of the target sky cube.
+    nu : ArrayLike
+        Channel centre frequencies in Hz.
+    shape : tuple of int
+        Target cube shape ``(nx, ny, n_ch)``.
+    weights : ArrayLike, optional
+        Per-galaxy weights. Uniform weights if ``None``.
+    random_counts : ArrayLike, optional
+        Pre-painted random count cube :math:`R` of shape ``shape`` (reused
+        across mock realisations).
+    centre_pixels : bool, default True
+        Match :attr:`meer21cm.stack.Stacking.centre_pixels`.
+
+    Returns
+    -------
+    cube : NDArray[np.floating]
+        Painted count cube :math:`D_m` or random-subtracted cube :math:`g_m`,
+        shape ``shape``.
+    """
+    from .stack import paint_sky_counts, sky_mesh_positions
+
+    ra_arr = np.asarray(ra, dtype=float).ravel()
+    dec_arr = np.asarray(dec, dtype=float).ravel()
+    z_arr = np.asarray(redshift, dtype=float).ravel()
+    positions, inside = sky_mesh_positions(
+        ra_arr,
+        dec_arr,
+        z_arr,
+        wproj,
+        nu,
+        shape,
+        centre_pixels=centre_pixels,
+    )
+    if weights is None:
+        mass = np.ones(ra_arr.size, dtype=float)[inside]
+    else:
+        mass = np.asarray(weights, dtype=float).ravel()[inside]
+    counts = paint_sky_counts(positions, shape, mass=mass)
+    if random_counts is None:
+        return counts
+    rand_arr = np.asarray(random_counts, dtype=float)
+    if rand_arr.shape != tuple(shape):
+        raise ValueError(
+            f"random_counts shape {rand_arr.shape} does not match cube shape {tuple(shape)}"
+        )
+    r_sum = float(np.sum(rand_arr))
+    if r_sum <= 0.0:
+        return counts
+    alpha = float(np.sum(counts)) / r_sum
+    return counts - alpha * rand_arr
+
+
+def radial_cleaning_transfer(
+    mock_data: ArrayLike,
+    chi_u: ArrayLike,
+    dchi_u: float,
+    kpar_edges: ArrayLike,
+    *,
+    mock_data_2: ArrayLike | None = None,
+    chi_ch: ArrayLike | None = None,
+    dchi_ch: ArrayLike | None = None,
+    dchi_vox: float | None = None,
+    taper: bool | Callable[[int], ArrayLike] = True,
+    N_fg: int | None = None,
+    R_mat: ArrayLike | None = None,
+    uncleaned_data: ArrayLike | None = None,
+    pca_map_weights: ArrayLike | None = None,
+    map_weights: ArrayLike | None = None,
+    mean_center_map: bool = True,
+    project_combined: bool = True,
+    subtract_cleaned_data: bool = True,
+    mock_dilution: ArrayLike | None = None,
+    mock_amplitude: float = 1.0,
+    sightline_weights: ArrayLike | None = None,
+    include_geometric: bool = True,
+    return_power_1d: bool = False,
+    cleaned_data: ArrayLike | str | None = "auto",
+):
+    r"""
+    Numerical radial transfer function from mock injection into a sky cube.
+
+    Convenience functional interface to
+    :meth:`RadialTransferFunction.measure_mock_transfer`. By default
+    (matching :class:`TransferFunction`), the injected mock :math:`m` is
+    cleaned together with ``uncleaned_data`` :math:`d` and the cleaned data
+    alone is subtracted:
+
+    .. math::
+
+        m_{\rm clean} = R_{m+d}(m + d) - R_d\, d,
+        \qquad
+        T_{\rm clean}(k_\parallel)
+        = \frac{\hat P_{1D}(w_{\rm HI}\, m_{\rm clean},\, g;\; k_\parallel)}
+               {\hat P_{1D}(w_{\rm HI}\, m,\, g;\; k_\parallel)},
+
+    where :math:`g = m` (default auto/HI mode) or ``mock_data_2`` (footprint-matched
+    galaxy cube :math:`g_m = D_m - \alpha_m R`). When ``include_geometric=True``
+    (default), :math:`T_{\rm clean}(k_\parallel)` is multiplied by the
+    channelisation and regridding transfer :math:`T_{\rm geom}(k_\parallel)` to
+    return the total radial transfer function
+    :math:`T_{\rm total}(k_\parallel) = T_{\rm geom}\, T_{\rm clean}`.
+
+    Parameters
+    ----------
+    mock_data : ArrayLike
+        Mock HI sky cube :math:`m`, shape ``(nx, ny, n_ch)`` or ``(n_pix, n_ch)``.
+    chi_u : ArrayLike
+        Ascending uniform comoving grid, in Mpc.
+    dchi_u : float
+        Spacing of ``chi_u``, in Mpc.
+    kpar_edges : ArrayLike
+        Bin edges in :math:`k_\parallel`, in Mpc^-1.
+    mock_data_2 : ArrayLike, default None
+        Optional second sky cube :math:`g_m` (e.g. footprint-matched painted
+        galaxy cube :math:`D_m - \alpha_m R`) to cross-correlate against the HI
+        leg. When ``None``, correlates :math:`m_{\rm clean}` against :math:`m`.
+    chi_ch, dchi_ch, dchi_vox, taper
+        Map-making radial geometry; see :class:`RadialTransferFunction`.
+    N_fg, R_mat, uncleaned_data, pca_map_weights, map_weights, mean_center_map, project_combined, subtract_cleaned_data, mock_dilution, mock_amplitude, sightline_weights
+        Foreground-cleaning and injection options with defaults consistent with
+        :class:`TransferFunction`; see :class:`RadialTransferFunction`.
+    include_geometric : bool, default True
+        Multiply :math:`T_{\rm clean}` by the deterministic channelisation and
+        regridding transfer :math:`T_{\rm geom}`.
+    return_power_1d : bool, default False
+        Also return ``(power_orig, power_cleaned)`` 1D LOS spectra.
+    cleaned_data : np.ndarray, "auto", or None, default "auto"
+        Precomputed :math:`R_d\,d` cube, ``"auto"``, or ``None``.
+
+    Returns
+    -------
+    k1deff : NDArray[np.floating]
+        Effective :math:`k_\parallel` bin centres, in Mpc^-1.
+    transfer : NDArray[np.floating]
+        Estimated radial transfer per bin.
+    power_orig : NDArray[np.floating], optional
+        Original mock 1D LOS spectrum (when ``return_power_1d=True``).
+    power_cleaned : NDArray[np.floating], optional
+        Cleaned-mock 1D LOS cross-power (when ``return_power_1d=True``).
+    """
+    rtf = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        dchi_ch=dchi_ch,
+        dchi_vox=dchi_vox,
+        taper=taper,
+        N_fg=N_fg,
+        R_mat=R_mat,
+        uncleaned_data=uncleaned_data,
+        pca_map_weights=pca_map_weights,
+        map_weights=map_weights,
+        mean_center_map=mean_center_map,
+        project_combined=project_combined,
+        subtract_cleaned_data=subtract_cleaned_data,
+        mock_dilution=mock_dilution,
+        mock_amplitude=mock_amplitude,
+        sightline_weights=sightline_weights,
+    )
+    return rtf.measure_mock_transfer(
+        mock_data,
+        kpar_edges,
+        mock_data_2=mock_data_2,
+        include_geometric=include_geometric,
+        return_power_1d=return_power_1d,
+        cleaned_data=cleaned_data,
+    )
+
+
+_RADIAL_MOCK_ATTRS = (
+    "wproj",
+    "num_pix_x",
+    "num_pix_y",
+    "hp_nside",
+    "nu",
+    "map_has_sampling",
+    "weights_map_pixel",
+    "true_cosmology",
+    "fiducial_cosmology",
+    "sigma_beam_ch",
+    "beam_model",
+    "beam_unit",
+    "ps_type",
+    "cold",
+    "backend",
+    "omega_hi",
+    "tracer_bias_1",
+    "tracer_bias_2",
+    "sigma_v_1",
+    "sigma_v_2",
+    "cross_coeff",
+    "include_beam",
+    "fog_profile",
+    "mean_amp_1",
+    "mean_amp_2",
+    "kaiser_rsd",
+    "sigma_z_1",
+    "sampling_resol",
+    "box_buffkick",
+    "num_particle_per_pixel",
+    "flat_sky",
+    "flat_sky_padding",
+    "batch_number",
+    "precision",
+    "density",
+    "negative_density_handling",
+)
+
+
+def run_radial_tf_calculation(
+    mock_attr_dict,
+    chi_u,
+    dchi_u,
+    kpar_edges,
+    chi_ch=None,
+    dchi_ch=None,
+    dchi_vox=None,
+    taper=True,
+    N_fg=None,
+    R_mat=None,
+    uncleaned_data=None,
+    pca_map_weights=None,
+    mean_center_map=True,
+    project_combined=True,
+    subtract_cleaned_data=True,
+    mock_dilution=None,
+    sightline_weights=None,
+    include_geometric=True,
+    return_power_1d=False,
+    unmask_during_mock=False,
+    ra_range=None,
+    dec_range=None,
+    mock_directory=None,
+    convolve_loaded_mock=False,
+    hi_stem="HI_mock_",
+    cleaned_data="auto",
+    mock_amplitude=1.0,
+    map_weights=None,
+    random_counts=None,
+    type="auto",
+    gal_cat=None,
+    gal_stem="gal_mock_",
+    discrete_source_dndz=None,
+    centre_pixels=True,
+):
+    r"""
+    Run one mock realisation of the numerical radial transfer function.
+
+    Generates (or loads from ``mock_directory``) one HI mock cube :math:`m`,
+    cleans it via :meth:`RadialTransferFunction.clean_mock` (by default
+    :math:`R_{m+d}(m+d) - R_d\,d`), and estimates the 1D LOS transfer using
+    :func:`meer21cm.los.estimate_1d_power`:
+
+    - ``type="auto"`` (default): cross-correlates :math:`m_{\rm clean}` with
+      :math:`m`.
+    - ``type="cross"``: loads or generates the paired simulated galaxy
+      catalogue, paints :math:`g_m = D_m - \alpha_m R` onto the same sky grid
+      (reusing ``random_counts`` :math:`R`), and computes
+      :math:`\hat P_{1D}(w_{\rm HI}\, m_{\rm clean}, g_m) / \hat P_{1D}(w_{\rm HI}\, m, g_m)`.
+
+    Parameters
+    ----------
+    mock_attr_dict : dict
+        Keyword arguments to initialize :class:`meer21cm.mock.MockSimulation`.
+    chi_u, dchi_u, kpar_edges, chi_ch, dchi_ch, dchi_vox, taper
+        Radial grid, binning, and taper specification.
+    N_fg, R_mat, uncleaned_data, pca_map_weights, mean_center_map, project_combined, subtract_cleaned_data, mock_dilution, mock_amplitude, map_weights, random_counts, sightline_weights
+        Foreground-cleaning, footprint weighting, and injection options
+        matching :class:`RadialTransferFunction`.
+    include_geometric : bool, default True
+        Multiply the cleaning transfer by the deterministic channelisation and
+        regridding transfer :math:`T_{\rm geom}(k_\parallel)`.
+    return_power_1d : bool, default False
+        Include ``(power_orig, power_cleaned)`` in the returned list.
+    unmask_during_mock : bool, default False
+        Unmask the sky during mock generation, then re-apply the original mask.
+    ra_range, dec_range : tuple, default None
+        Optional RA/Dec trim applied to the generated/loaded mock cube (and
+        galaxy catalogue when ``type="cross"``).
+    mock_directory : str, default None
+        Prefix for precomputed ``{hi_stem}{seed}.pkl`` (and galaxy FITS) files.
+    convolve_loaded_mock : bool, default False
+        Apply Gaussian beam convolution to cubes loaded from ``mock_directory``.
+    hi_stem : str, default "HI_mock_"
+        Filename stem for precomputed HI pickles.
+    cleaned_data : np.ndarray, "auto", or None, default "auto"
+        Precomputed :math:`R_d\,d` cube reused across seeds, ``"auto"``, or
+        ``None``.
+    type : {'auto', 'cross'}, default 'auto'
+        ``'auto'`` correlates HI against HI; ``'cross'`` correlates HI against
+        the footprint-matched painted mock galaxy cube :math:`g_m`.
+    gal_cat : str, default None
+        Optional tracer name selecting ``gal_{gal_cat}_mock_{seed}.fits``.
+    gal_stem : str, default "gal_mock_"
+        Galaxy filename stem when ``gal_cat`` is ``None``.
+    discrete_source_dndz : callable or tuple, default None
+        Optional radial selection passed to ``mock.discrete_source_dndz`` when
+        generating mock galaxies on the fly.
+    centre_pixels : bool, default True
+        Forwarded to :func:`paint_galaxy_fkp_cube`.
+
+    Returns
+    -------
+    result : list
+        ``[tf_1d]`` by default, or ``[tf_1d, power_orig, power_cleaned]`` when
+        ``return_power_1d=True``.
+    """
+    mode = str(type).lower()
+    if mode not in ("auto", "cross"):
+        raise ValueError(f"type must be 'auto' or 'cross', got {type!r}")
+    rtf = RadialTransferFunction(
+        chi_u,
+        dchi_u,
+        chi_ch=chi_ch,
+        dchi_ch=dchi_ch,
+        dchi_vox=dchi_vox,
+        taper=taper,
+        N_fg=N_fg,
+        R_mat=R_mat,
+        uncleaned_data=uncleaned_data,
+        pca_map_weights=pca_map_weights,
+        map_weights=map_weights,
+        random_counts=random_counts,
+        mean_center_map=mean_center_map,
+        project_combined=project_combined,
+        subtract_cleaned_data=subtract_cleaned_data,
+        mock_dilution=mock_dilution,
+        mock_amplitude=mock_amplitude,
+        sightline_weights=sightline_weights,
+    )
+    mock = MockSimulation(**mock_attr_dict)
+    if discrete_source_dndz is not None:
+        if not isinstance(discrete_source_dndz, Callable):
+            mock.discrete_source_dndz = interp1d(
+                discrete_source_dndz[0],
+                discrete_source_dndz[1],
+                kind="linear",
+                bounds_error=False,
+                fill_value=0,
+            )
+        else:
+            mock.discrete_source_dndz = discrete_source_dndz
+
+    if mock_directory is None:
+        if unmask_during_mock:
+            W_HI_mock = mock.W_HI.copy()
+            w_HI_mock = mock.w_HI.copy()
+            mock.W_HI = np.ones_like(mock.W_HI)
+            mock.w_HI = np.ones_like(mock.w_HI)
+        mock.data = mock.propagate_mock_field_to_data(mock.mock_tracer_field_1)
+        if mode == "cross":
+            mock.propagate_mock_tracer_to_gal_cat()
+        if unmask_during_mock:
+            mock.W_HI = W_HI_mock
+            mock.w_HI = w_HI_mock
+            mock.data[mock.W_HI == 0] = 0
+    else:
+        load_precomputed_mock(
+            mock,
+            mock_directory,
+            read_galaxies=(mode == "cross"),
+            convolve_loaded_mock=convolve_loaded_mock,
+            gal_cat=gal_cat,
+            hi_stem=hi_stem,
+            gal_stem=gal_stem,
+        )
+    if ra_range is not None:
+        mock.ra_range = ra_range
+    if dec_range is not None:
+        mock.dec_range = dec_range
+    if ra_range is not None or dec_range is not None:
+        mock.trim_map_to_range()
+        if mode == "cross":
+            mock.trim_gal_to_range()
+
+    mock_data_2 = None
+    if mode == "cross":
+        mock_data_2 = paint_galaxy_fkp_cube(
+            mock.ra_gal,
+            mock.dec_gal,
+            mock.z_gal,
+            mock.wproj,
+            mock.nu,
+            mock.data.shape,
+            weights=getattr(mock, "weights_gal", None),
+            random_counts=random_counts,
+            centre_pixels=centre_pixels,
+        )
+
+    measured = rtf.measure_mock_transfer(
+        mock.data,
+        kpar_edges,
+        mock_data_2=mock_data_2,
+        include_geometric=include_geometric,
+        return_power_1d=return_power_1d,
+        cleaned_data=cleaned_data,
+    )
+    if return_power_1d:
+        _k1deff, tf_1d, power_orig, power_cleaned = measured
+        return [tf_1d, power_orig, power_cleaned]
+    _k1deff, tf_1d = measured
+    return [tf_1d]
+
+
+class RadialTransferFunction:
+    r"""
+    Radial (frequency-axis) transfer of the map-making and foreground-cleaning chain.
+
+    This class models two complementary radial transfer components used by
+    :class:`meer21cm.los.LineOfSightPowerSpectrum`:
+
+    1. **Map-making (geometric) radial transfer** :math:`T_{\rm geom}(k_\parallel)`:
+       the deterministic response of channel averaging, optional fixed linear
+       channel matrix ``clean_matrix``, linear interpolation onto the uniform
+       comoving grid ``chi_u``, and the finite-aperture tapered DFT. Because the
+       comoving channel width varies across the band, a unit plane wave
+       :math:`e^{ik\chi}` is pushed through the chain and
+
+       .. math::
+
+           |T_{\rm geom}(k)|^2 = \left| \tilde T_{\rm out}(k) / \tilde T_{\rm in}(k) \right|^2.
+
+    2. **Empirical foreground-cleaning signal-loss transfer**
+       :math:`T_{\rm clean}(k_\parallel)` (consistent with
+       :class:`TransferFunction`): a mock HI sky cube :math:`m` is injected into
+       ``uncleaned_data`` :math:`d`, cleaned with PCA (``N_fg`` modes) or a
+       fixed matrix ``R_mat``, and cross-correlated with the uncleaned mock
+       :math:`m` along the line of sight. With the default settings
+       ``project_combined=True`` and ``subtract_cleaned_data=True``:
+
+       .. math::
+
+           m_{\rm clean} = R_{m+d}(m + d) - R_d\, d,
+           \qquad
+           T_{\rm clean}(k_\parallel)
+           = \frac{\hat P_{1D}(m_{\rm clean},\, m;\; k_\parallel)}
+                  {\hat P_{1D}(m,\, m;\; k_\parallel)}.
+
+       The **total radial transfer function** combines both effects:
+
+       .. math::
+
+           T_{\rm total}(k_\parallel) = T_{\rm geom}(k_\parallel)\, T_{\rm clean}(k_\parallel).
+
+       Once an empirical cleaning transfer has been measured (or attached via
+       :meth:`set_cleaning_transfer`), :meth:`transfer` returns
+       :math:`T_{\rm total}(k_\parallel)` so attaching the instance to
+       :class:`meer21cm.los.LineOfSightPowerSpectrum` applies both map-making
+       and foreground-cleaning transfer automatically.
 
     Parameters
     ----------
@@ -1750,22 +2215,81 @@ class RadialTransferFunction:
     dchi_u : float
         Spacing of ``chi_u``, in Mpc.
     chi_ch : ndarray, default None
-        Comoving centres of the frequency channels, in Mpc.  If ``None`` the
-        signal is assumed to be already on ``chi_u`` and the channelisation
-        and regridding steps are the identity.
+        Comoving centres of the frequency channels, in Mpc, ordered identically
+        to the channel axis of any sky cubes passed to :meth:`clean_mock` or
+        :meth:`measure_mock_transfer` (e.g. descending :math:`\chi` for
+        ascending frequency ``nu``).  If ``None``, cubes are assumed to be
+        already sampled on ``chi_u`` and the channelisation/regridding steps
+        are the identity.
     dchi_ch : ndarray, default None
-        Comoving width of each channel, in Mpc.  Defaults to the median
-        spacing of ``chi_ch``.
+        Comoving width of each channel, in Mpc, ordered identically to
+        ``chi_ch``.  Defaults to the median spacing of sorted ``chi_ch``.
     dchi_vox : float, default None
         Spacing of the voxel grid used for the channel average, in Mpc.
         Defaults to the median ``dchi_ch``.
-    taper : str or callable, default "hann"
-        ``"hann"``, ``"none"``, or a callable ``f(n) -> (n,) array``.
+    taper : bool or callable, default True
+        ``True`` applies a periodic Hann window, ``False`` none, and a
+        callable ``f(n) -> (n,) array`` is used as given.
     clean_matrix : ndarray, default None
-        Optional ``(n_ch, n_ch)`` matrix applied to the channel vector before
-        regridding.  This is the extension point for a foreground-cleaning
-        transfer: pass the cleaning matrix and the returned transfer includes
-        its signal loss.
+        Optional ``(n_ch, n_ch)`` matrix applied to the sorted channel vector
+        in the deterministic plane-wave chain before regridding.
+    N_fg : int, default None
+        Number of PCA eigenmodes removed during mock-injection cleaning.
+    R_mat : ndarray, default None
+        Optional fixed ``(n_ch, n_ch)`` cleaning matrix (in the native channel
+        order of ``uncleaned_data`` / ``mock_data``) used by :meth:`clean_mock`
+        without running PCA eigendecomposition.
+    uncleaned_data : ndarray, default None
+        Uncleaned sky cube :math:`d`, shape ``(nx, ny, n_ch)`` (WCS) or
+        ``(n_pix, n_ch)`` (HEALPix), into which mock HI cubes :math:`m` are
+        injected. ``None`` is treated as all-zeros.
+    pca_map_weights : ndarray, default None
+        Weights used for channel mean-centering and PCA covariance estimation,
+        matching the sky shape of ``uncleaned_data`` / ``mock_data``.
+    mean_center_map : bool, default True
+        Whether to mean-center each frequency channel (weighted by
+        ``pca_map_weights``) before PCA cleaning, consistent with
+        :class:`TransferFunction`.
+    project_combined : bool, default True
+        If True (default, consistent with :class:`TransferFunction`), apply the
+        cleaning matrix :math:`R_{m+d}` to ``uncleaned_data + mock``. If False,
+        apply :math:`R_{m+d}` to ``mock`` only (underestimates non-linear signal
+        loss; kept as an option for comparison).
+    subtract_cleaned_data : bool, default True
+        Has no effect with ``project_combined=False``. If True (default,
+        consistent with :class:`TransferFunction`), subtract :math:`R_d\,d`
+        (``uncleaned_data`` cleaned with its own PCA matrix or ``R_mat``) from
+        :math:`R_{m+d}(m+d)` before cross-correlating with :math:`m`, reducing
+        realisation-to-realisation scatter without biasing the mean transfer.
+    mock_dilution : ndarray, default None
+        Optional multiplicative dilution array (e.g. ``hit / hit_nomask``)
+        applied to the mock HI cube before injection and divided back out of
+        the cleaned output after data subtraction, keeping the reference
+        denominator undiluted (consistent with :class:`TransferFunction`).
+    mock_amplitude : float, default 1.0
+        Optional positive scalar amplitude scaling :math:`\epsilon` applied to
+        the mock HI cube before injection and divided back out after cleaning
+        and data subtraction (composes multiplicatively with
+        ``mock_dilution``). Setting e.g. ``mock_amplitude=0.1`` suppresses
+        self-injection covariance doubling when PCA modes probe the HI+noise
+        bulk.
+    map_weights : ndarray, default None
+        Optional weights :math:`w_{\rm HI}` multiplying the HI leg (both
+        ``mock_clean`` and ``mock_orig``) before 1D LOS cross-power estimation,
+        matching :attr:`meer21cm.stack.Stacking.w_HI`.
+    random_counts : ndarray, default None
+        Optional pre-painted random count cube :math:`R` of shape
+        ``(nx, ny, n_ch)`` reused across mock seeds in ``type="cross"`` mode to
+        form :math:`g_m = D_m - \alpha_m R`.
+    sightline_weights : ndarray, default None
+        Optional per-sightline weights passed to
+        :func:`meer21cm.los.estimate_1d_power`. Defaults to uniform weights
+        over finite sightlines when ``map_weights`` or ``mock_data_2`` is used,
+        else channel-averaged ``pca_map_weights`` (when provided).
+    k1dbins : ndarray, default None
+        Optional default :math:`k_\parallel` bin edges in Mpc^-1 used when
+        ``kpar_edges`` is omitted in :meth:`measure_mock_transfer` or
+        :meth:`run`.
 
     Notes
     -----
@@ -1784,6 +2308,19 @@ class RadialTransferFunction:
         dchi_vox: float | None = None,
         taper: bool | Callable[[int], ArrayLike] = True,
         clean_matrix: ArrayLike | None = None,
+        N_fg: int | None = None,
+        R_mat: ArrayLike | None = None,
+        uncleaned_data: ArrayLike | None = None,
+        pca_map_weights: ArrayLike | None = None,
+        map_weights: ArrayLike | None = None,
+        random_counts: ArrayLike | None = None,
+        mean_center_map: bool = True,
+        project_combined: bool = True,
+        subtract_cleaned_data: bool = True,
+        mock_dilution: ArrayLike | None = None,
+        mock_amplitude: float = 1.0,
+        sightline_weights: ArrayLike | None = None,
+        k1dbins: ArrayLike | None = None,
     ):
         chi_u_arr = np.asarray(chi_u, dtype=float)
         if chi_u_arr.ndim != 1 or chi_u_arr.size < 2:
@@ -1800,12 +2337,14 @@ class RadialTransferFunction:
             if clean_matrix is not None:
                 raise ValueError("clean_matrix requires chi_ch to be given")
             self.chi_ch = None
+            self._chi_ch_input = None
             self.dchi_ch = None
             self.dchi_vox = None
         else:
             chi_ch_arr = np.asarray(chi_ch, dtype=float)
             if chi_ch_arr.ndim != 1 or chi_ch_arr.size < 2:
                 raise ValueError("chi_ch must be a 1-D array with at least 2 values")
+            self._chi_ch_input = chi_ch_arr.copy()
             order = np.argsort(chi_ch_arr)
             self.chi_ch = chi_ch_arr[order]
             if dchi_ch is None:
@@ -1835,6 +2374,237 @@ class RadialTransferFunction:
                     f"= ({self.chi_ch.size}, {self.chi_ch.size}), got {mat.shape}"
                 )
             self.clean_matrix = mat
+
+        n_expected = self.chi_u.size if self.chi_ch is None else self.chi_ch.size
+        if N_fg is not None:
+            n_fg_int = int(N_fg)
+            if n_fg_int < 0:
+                raise ValueError(f"N_fg must be non-negative, got {N_fg!r}")
+            self.N_fg = n_fg_int
+        else:
+            self.N_fg = None
+
+        if R_mat is None:
+            self.R_mat = None
+        else:
+            rmat = np.asarray(R_mat, dtype=float)
+            if rmat.ndim != 2 or rmat.shape[0] != rmat.shape[1]:
+                raise ValueError("R_mat must be a square 2-D array")
+            if rmat.shape[0] != n_expected:
+                raise ValueError(
+                    "R_mat must have shape (n_channels, n_channels) "
+                    f"= ({n_expected}, {n_expected}), got {rmat.shape}"
+                )
+            self.R_mat = rmat
+
+        if uncleaned_data is None:
+            self.uncleaned_data = None
+        else:
+            udata = np.asarray(uncleaned_data, dtype=float)
+            if udata.ndim not in (2, 3) or udata.shape[-1] != n_expected:
+                raise ValueError(
+                    f"uncleaned_data must be 2-D or 3-D with last axis {n_expected}, "
+                    f"got {udata.shape}"
+                )
+            self.uncleaned_data = udata
+
+        self.pca_map_weights = (
+            None
+            if pca_map_weights is None
+            else np.asarray(pca_map_weights, dtype=float)
+        )
+        self.map_weights = (
+            None if map_weights is None else np.asarray(map_weights, dtype=float)
+        )
+        self.random_counts = (
+            None if random_counts is None else np.asarray(random_counts, dtype=float)
+        )
+        self.mean_center_map = bool(mean_center_map)
+        self.project_combined = bool(project_combined)
+        self.subtract_cleaned_data = bool(subtract_cleaned_data)
+        self.mock_dilution = (
+            None if mock_dilution is None else np.asarray(mock_dilution, dtype=float)
+        )
+        amp = float(mock_amplitude)
+        if not np.isfinite(amp) or amp <= 0.0:
+            raise ValueError(
+                f"mock_amplitude must be a positive finite number, got {mock_amplitude!r}"
+            )
+        self.mock_amplitude = amp
+        self.sightline_weights = (
+            None
+            if sightline_weights is None
+            else np.asarray(sightline_weights, dtype=float)
+        )
+        self.k1dbins = None if k1dbins is None else np.asarray(k1dbins, dtype=float)
+        self._empirical_kpar: NDArray[np.floating] | None = None
+        self._empirical_tf_clean: NDArray[np.floating] | None = None
+        self._empirical_zero_dc: bool = True
+
+    @classmethod
+    def from_los(
+        cls,
+        los,
+        *,
+        dchi_vox: float | None = None,
+        clean_matrix: ArrayLike | None = None,
+        N_fg: int | None = None,
+        R_mat: ArrayLike | None = None,
+        uncleaned_data: ArrayLike | None = None,
+        pca_map_weights: ArrayLike | None = None,
+        map_weights: ArrayLike | None = None,
+        random_counts: ArrayLike | None = None,
+        mean_center_map: bool = True,
+        project_combined: bool = True,
+        subtract_cleaned_data: bool = True,
+        mock_dilution: ArrayLike | None = None,
+        mock_amplitude: float = 1.0,
+        sightline_weights: ArrayLike | None = None,
+        k1dbins: ArrayLike | None = None,
+    ) -> "RadialTransferFunction":
+        """
+        Build a :class:`RadialTransferFunction` matching a
+        :class:`~meer21cm.los.LineOfSightPowerSpectrum` instance.
+
+        Copies the comoving channel and uniform grid geometry, taper, default
+        ``k1dbins``, and optional pixel weights so numerical mock-injection
+        transfer measurements match the estimator settings of ``los``.
+        """
+        dchi_ch = np.asarray(los.dchi_ch, dtype=float)
+        if dchi_vox is None:
+            dchi_vox = float(np.median(dchi_ch)) / 4.0
+        if pca_map_weights is None:
+            w_pix = getattr(los, "weights_map_pixel", None)
+            if w_pix is not None:
+                pca_map_weights = np.asarray(w_pix, dtype=float)
+        if k1dbins is None:
+            k1dbins = los.k1dbins if los.k1dbins is not None else los._default_k1dbins()
+        return cls(
+            los.chi_u,
+            los.dchi_u,
+            chi_ch=los.chi_ch,
+            dchi_ch=dchi_ch,
+            dchi_vox=dchi_vox,
+            taper=los.taper,
+            clean_matrix=clean_matrix,
+            N_fg=N_fg,
+            R_mat=R_mat,
+            uncleaned_data=uncleaned_data,
+            pca_map_weights=pca_map_weights,
+            map_weights=map_weights,
+            random_counts=random_counts,
+            mean_center_map=mean_center_map,
+            project_combined=project_combined,
+            subtract_cleaned_data=subtract_cleaned_data,
+            mock_dilution=mock_dilution,
+            mock_amplitude=mock_amplitude,
+            sightline_weights=sightline_weights,
+            k1dbins=k1dbins,
+        )
+
+    @classmethod
+    def from_stacking(
+        cls,
+        stack,
+        *,
+        over: int = 2,
+        taper: bool | Callable[[int], ArrayLike] = True,
+        dchi_vox: float | None = None,
+        clean_matrix: ArrayLike | None = None,
+        N_fg: int | None = None,
+        R_mat: ArrayLike | None = None,
+        uncleaned_data: ArrayLike | None = None,
+        pca_map_weights: ArrayLike | None = None,
+        map_weights: ArrayLike | None = None,
+        random_counts: ArrayLike | None = None,
+        mean_center_map: bool = True,
+        project_combined: bool = True,
+        subtract_cleaned_data: bool = True,
+        mock_dilution: ArrayLike | None = None,
+        mock_amplitude: float = 1.0,
+        sightline_weights: ArrayLike | None = None,
+        k1dbins: ArrayLike | None = None,
+    ) -> "RadialTransferFunction":
+        r"""
+        Build a :class:`RadialTransferFunction` matching a
+        :class:`~meer21cm.stack.Stacking` instance for footprint-matched
+        HI × galaxy radial transfer estimation.
+
+        Copies the comoving channel geometry ``chi_ch`` / ``dchi_ch``, builds
+        the uniform comoving grid ``chi_u``, inherits ``w_HI`` as both
+        ``map_weights`` and default ``pca_map_weights``, and—when random
+        coordinates ``ra_rand`` / ``dec_rand`` / ``z_rand`` are attached to
+        ``stack`` and ``random_counts`` is not supplied—paints the random count
+        cube :math:`R` once onto ``stack.data.shape`` for reuse across mock
+        realisations.
+        """
+        from .los import uniform_comoving_grid
+
+        chi_ch = np.asarray(stack.chi_ch, dtype=float)
+        dchi_ch = np.asarray(stack.dchi_ch, dtype=float)
+        chi_u, dchi_u = uniform_comoving_grid(chi_ch, over=over)
+        if dchi_vox is None:
+            dchi_vox = float(np.median(dchi_ch)) / 4.0
+
+        w_hi = getattr(stack, "w_HI", None)
+        if map_weights is None and w_hi is not None:
+            map_weights = np.asarray(w_hi, dtype=float)
+        if pca_map_weights is None and w_hi is not None:
+            pca_map_weights = np.asarray(w_hi, dtype=float)
+
+        if random_counts is None:
+            ra_r = getattr(stack, "ra_rand", None)
+            dec_r = getattr(stack, "dec_rand", None)
+            z_r = getattr(stack, "z_rand", None)
+            if ra_r is not None and dec_r is not None and z_r is not None:
+                data_arr = None if stack.data is None else np.asarray(stack.data)
+                if data_arr is not None and data_arr.ndim == 3:
+                    cube_shape = tuple(data_arr.shape)
+                else:
+                    cube_shape = (
+                        int(stack.num_pix_x),
+                        int(stack.num_pix_y),
+                        int(chi_ch.size),
+                    )
+                random_counts = paint_galaxy_fkp_cube(
+                    ra_r,
+                    dec_r,
+                    z_r,
+                    stack.wproj,
+                    stack.nu,
+                    cube_shape,
+                    weights=getattr(stack, "weights_rand", None),
+                    random_counts=None,
+                    centre_pixels=bool(getattr(stack, "centre_pixels", True)),
+                )
+
+        if k1dbins is None:
+            k_fft = 2.0 * np.pi * np.fft.rfftfreq(chi_u.size, d=dchi_u)
+            if k_fft.size >= 3:
+                k1dbins = k_fft[2 : min(k_fft.size, 39)]
+
+        return cls(
+            chi_u,
+            dchi_u,
+            chi_ch=chi_ch,
+            dchi_ch=dchi_ch,
+            dchi_vox=dchi_vox,
+            taper=taper,
+            clean_matrix=clean_matrix,
+            N_fg=N_fg,
+            R_mat=R_mat,
+            uncleaned_data=uncleaned_data,
+            pca_map_weights=pca_map_weights,
+            map_weights=map_weights,
+            random_counts=random_counts,
+            mean_center_map=mean_center_map,
+            project_combined=project_combined,
+            subtract_cleaned_data=subtract_cleaned_data,
+            mock_dilution=mock_dilution,
+            mock_amplitude=mock_amplitude,
+            sightline_weights=sightline_weights,
+            k1dbins=k1dbins,
+        )
 
     # -- taper ---------------------------------------------------------
     def _taper_values(self, n: int) -> NDArray[np.floating]:
@@ -1874,11 +2644,11 @@ class RadialTransferFunction:
         )
 
     def _apply(
-        self, values: NDArray[np.complexfloating]
+        self, values: NDArray[np.complexfloating], *, apply_clean_matrix: bool = True
     ) -> NDArray[np.complexfloating]:
         """Full radial chain applied to a signal on the voxel grid."""
         fch = self._channelise(values)
-        if self.clean_matrix is not None:
+        if apply_clean_matrix and self.clean_matrix is not None:
             fch = self.clean_matrix @ fch
         return self._regrid(fch)
 
@@ -1889,10 +2659,760 @@ class RadialTransferFunction:
         kf = 2.0 * np.pi * np.fft.fftfreq(signal.size, d=self.dchi_u)
         return fk[int(np.argmin(np.abs(kf - k)))]
 
+    def _plane_wave_transfer(
+        self, k: ArrayLike, *, apply_clean_matrix: bool
+    ) -> NDArray[np.floating]:
+        k_arr = np.atleast_1d(np.asarray(k, dtype=float)).ravel()
+        out = np.zeros(k_arr.size, dtype=float)
+        ref = np.exp(1j * np.outer(k_arr, self.chi_u))
+        for i, q in enumerate(k_arr):
+            if self.chi_ch is None:
+                sig = ref[i]
+            else:
+                sig = self._apply(
+                    np.exp(1j * q * self.voxel_grid()),
+                    apply_clean_matrix=apply_clean_matrix,
+                )
+            num = self._amplitude(sig, q)
+            den = self._amplitude(ref[i], q)
+            out[i] = np.abs(num / den) ** 2 if den != 0 else np.nan
+        return out
+
+    # -- foreground-cleaning mock-injection methods --------------------
+    def _resolve_cube_weights(
+        self, weights_in: ArrayLike | None, shape: tuple[int, ...], name: str
+    ) -> NDArray[np.floating] | None:
+        if weights_in is None:
+            return None
+        w = np.asarray(weights_in, dtype=float)
+        if w.shape == shape:
+            return w
+        if w.shape == shape[:-1]:
+            return np.broadcast_to(w[..., None], shape).copy()
+        if w.ndim == 1 and w.size == shape[-1]:
+            return np.broadcast_to(
+                w[(None,) * (len(shape) - 1) + (slice(None),)], shape
+            ).copy()
+        raise ValueError(
+            f"{name} shape {w.shape} is incompatible with cube shape {shape}"
+        )
+
+    def _resolve_pca_weights(self, shape: tuple[int, ...]) -> NDArray[np.floating]:
+        w = self._resolve_cube_weights(self.pca_map_weights, shape, "pca_map_weights")
+        return np.ones(shape, dtype=float) if w is None else w
+
+    def _resolve_sightline_weights(
+        self,
+        flat_orig: NDArray[np.floating],
+        flat_clean: NDArray[np.floating],
+        shape: tuple[int, ...],
+        *,
+        flat_other: NDArray[np.floating] | None = None,
+        has_map_weights: bool = False,
+    ) -> NDArray[np.floating]:
+        finite = np.all(np.isfinite(flat_orig), axis=-1) & np.all(
+            np.isfinite(flat_clean), axis=-1
+        )
+        if flat_other is not None:
+            finite = finite & np.all(np.isfinite(flat_other), axis=-1)
+        if self.sightline_weights is not None:
+            w_row = np.asarray(self.sightline_weights, dtype=float).ravel()
+            if w_row.size != flat_orig.shape[0]:
+                raise ValueError(
+                    f"sightline_weights must have {flat_orig.shape[0]} entries, "
+                    f"got {w_row.size}"
+                )
+            return np.where(finite & (w_row > 0), w_row, 0.0)
+        if flat_other is not None or has_map_weights:
+            # Footprint and voxel weights are already encoded in g_m and w_HI * m
+            return np.where(finite, 1.0, 0.0)
+        if self.pca_map_weights is not None:
+            w_cube = self._resolve_pca_weights(shape)
+            w_row = w_cube.reshape(flat_orig.shape[0], -1).mean(axis=-1)
+            return np.where(finite & (w_row > 0), w_row, 0.0)
+        return np.where(finite, 1.0, 0.0)
+
+    def get_cleaned_data(self) -> NDArray[np.floating] | None:
+        """
+        ``uncleaned_data`` cleaned with its own PCA matrix (or ``R_mat``), for
+        ``subtract_cleaned_data``.
+
+        Mirrors :meth:`TransferFunction.get_cleaned_data`. Returns ``None``
+        when nothing is to be subtracted: ``subtract_cleaned_data`` or
+        ``project_combined`` is False, or ``uncleaned_data`` is ``None`` or
+        zero everywhere. No rescaling by ``mock_dilution`` is applied here.
+        """
+        if (
+            not (self.subtract_cleaned_data and self.project_combined)
+            or self.uncleaned_data is None
+        ):
+            return None
+        if self.R_mat is None and self.N_fg is None:
+            raise ValueError("Either N_fg or R_mat must be set to compute cleaned_data")
+        weights = self._resolve_pca_weights(self.uncleaned_data.shape)
+        return _compute_cleaned_data(
+            self.uncleaned_data,
+            self.N_fg,
+            weights,
+            self.mean_center_map,
+            self.R_mat,
+        )
+
+    def clean_mock(
+        self,
+        mock_data: ArrayLike,
+        *,
+        cleaned_data: ArrayLike | str | None = "auto",
+    ) -> NDArray[np.floating]:
+        r"""
+        Clean one injected mock HI cube using the configured PCA/matrix prescription.
+
+        By default (``project_combined=True``, ``subtract_cleaned_data=True``,
+        consistent with :class:`TransferFunction`), computes
+
+        .. math::
+
+            m_{\rm clean} = R_{m+d}(m + d) - R_d\, d,
+
+        applying ``mock_dilution`` before injection and dividing it back out
+        after subtraction when configured.
+
+        Parameters
+        ----------
+        mock_data : ArrayLike
+            Mock HI sky cube :math:`m`, shape ``(nx, ny, n_ch)`` or
+            ``(n_pix, n_ch)``.
+        cleaned_data : np.ndarray, "auto", or None, default "auto"
+            Precomputed :math:`R_d\,d` cube (e.g. from
+            :meth:`get_cleaned_data`), ``"auto"`` to compute automatically when
+            ``project_combined`` and ``subtract_cleaned_data`` are True, or
+            ``None`` to disable subtraction. Passing an explicit array with
+            ``project_combined=False`` raises ``ValueError``.
+
+        Returns
+        -------
+        NDArray[np.floating]
+            Cleaned mock cube :math:`m_{\rm clean}`, same shape as ``mock_data``.
+        """
+        if self.R_mat is None and self.N_fg is None:
+            raise ValueError(
+                "Either N_fg or R_mat must be provided for mock-injection cleaning"
+            )
+        mock_arr = np.asarray(mock_data, dtype=float)
+        n_expected = self.chi_u.size if self.chi_ch is None else self.chi_ch.size
+        if mock_arr.ndim not in (2, 3) or mock_arr.shape[-1] != n_expected:
+            raise ValueError(
+                f"mock_data must be 2-D or 3-D with last axis {n_expected}, "
+                f"got {mock_arr.shape}"
+            )
+        if self.uncleaned_data is None:
+            uncleaned = np.zeros_like(mock_arr, dtype=float)
+        else:
+            uncleaned = np.asarray(self.uncleaned_data, dtype=float)
+            if uncleaned.shape != mock_arr.shape:
+                raise ValueError(
+                    f"mock_data shape {mock_arr.shape} does not match "
+                    f"uncleaned_data shape {uncleaned.shape}"
+                )
+
+        weights = self._resolve_pca_weights(mock_arr.shape)
+        if isinstance(cleaned_data, str):
+            if cleaned_data != "auto":
+                raise ValueError("cleaned_data must be an array, None, or 'auto'")
+            resolved_cleaned = (
+                _compute_cleaned_data(
+                    uncleaned,
+                    self.N_fg,
+                    weights,
+                    self.mean_center_map,
+                    self.R_mat,
+                )
+                if (self.project_combined and self.subtract_cleaned_data)
+                else None
+            )
+        else:
+            if cleaned_data is not None and not self.project_combined:
+                raise ValueError("cleaned_data requires project_combined=True")
+            resolved_cleaned = (
+                None if cleaned_data is None else np.asarray(cleaned_data, dtype=float)
+            )
+
+        amp = float(self.mock_amplitude)
+        if not np.isfinite(amp) or amp <= 0.0:
+            raise ValueError(
+                f"mock_amplitude must be a positive finite number, got {self.mock_amplitude!r}"
+            )
+        if self.mock_dilution is not None:
+            dilution = np.asarray(self.mock_dilution, dtype=float) * amp
+            valid_dilution = np.isfinite(dilution) & (dilution != 0)
+            mock_inj = mock_arr * np.where(valid_dilution, dilution, 0.0)
+        elif amp != 1.0:
+            dilution = None
+            valid_dilution = None
+            mock_inj = mock_arr * amp
+        else:
+            dilution = None
+            valid_dilution = None
+            mock_inj = mock_arr
+
+        if self.R_mat is None and self.project_combined:
+            map_to_clean = uncleaned + mock_inj
+            cleaned = pca_clean(
+                map_to_clean,
+                self.N_fg,
+                weights=weights,
+                mean_center=self.mean_center_map,
+                ignore_nan=True,
+            )
+        else:
+            cleaning_matrix = self.R_mat
+            if cleaning_matrix is None:
+                cleaning_matrix = get_pca_matrix(
+                    uncleaned + mock_inj,
+                    self.N_fg,
+                    weights,
+                    self.mean_center_map,
+                )
+            cleaned = apply_cleaning_matrix(
+                mock_inj,
+                uncleaned,
+                cleaning_matrix,
+                weights,
+                self.mean_center_map,
+                self.project_combined,
+            )
+
+        if resolved_cleaned is not None:
+            cleaned = cleaned - resolved_cleaned
+
+        if dilution is not None:
+            cleaned = np.divide(
+                cleaned,
+                dilution,
+                out=np.zeros_like(cleaned, dtype=float),
+                where=valid_dilution,
+            )
+        elif amp != 1.0:
+            cleaned = cleaned / amp
+        return cleaned
+
+    def measure_mock_transfer(
+        self,
+        mock_data: ArrayLike,
+        kpar_edges: ArrayLike | None = None,
+        *,
+        mock_data_2: ArrayLike | None = None,
+        map_weights: ArrayLike | None = None,
+        include_geometric: bool = True,
+        return_power_1d: bool = False,
+        cleaned_data: ArrayLike | str | None = "auto",
+    ):
+        r"""
+        Measure one realisation of the radial transfer function from a mock cube.
+
+        Cleans ``mock_data`` via :meth:`clean_mock`, optionally weights the HI
+        leg by ``map_weights`` (or ``self.map_weights``), resamples onto
+        ``chi_u``, and computes the 1D LOS power ratio:
+
+        - Auto / HI-only mode (``mock_data_2 is None``):
+          :math:`\hat P_{1D}(w_{\rm HI} m_{\rm clean}, w_{\rm HI} m) / \hat P_{1D}(w_{\rm HI} m, w_{\rm HI} m)`.
+        - Footprint-matched HI × galaxy mode (``mock_data_2`` is :math:`g_m`):
+          :math:`\hat P_{1D}(w_{\rm HI} m_{\rm clean}, g_m) / \hat P_{1D}(w_{\rm HI} m, g_m)`.
+
+        When ``include_geometric=True`` (default), multiplies by
+        :meth:`geometric_transfer` to return the total radial transfer function.
+
+        Parameters
+        ----------
+        mock_data : ArrayLike
+            Mock HI sky cube :math:`m`, shape ``(nx, ny, n_ch)`` or
+            ``(n_pix, n_ch)``.
+        kpar_edges : ArrayLike, default None
+            Bin edges in :math:`k_\parallel`, in Mpc^-1. Defaults to
+            ``self.k1dbins``.
+        mock_data_2 : ArrayLike, default None
+            Optional second sky cube :math:`g_m` (e.g. footprint-matched painted
+            galaxy cube :math:`D_m - \alpha_m R` from
+            :func:`paint_galaxy_fkp_cube`), same shape as ``mock_data``.
+        map_weights : ArrayLike, default None
+            Optional HI-leg weight override (defaults to ``self.map_weights``).
+        include_geometric : bool, default True
+            Multiply :math:`T_{\rm clean}(k_\parallel)` by
+            :math:`T_{\rm geom}(k_\parallel)`.
+        return_power_1d : bool, default False
+            Also return ``(power_orig, power_cleaned)``.
+        cleaned_data : np.ndarray, "auto", or None, default "auto"
+            Forwarded to :meth:`clean_mock`.
+
+        Returns
+        -------
+        k1deff : NDArray[np.floating]
+            Effective :math:`k_\parallel` bin centres, in Mpc^-1.
+        tf : NDArray[np.floating]
+            Radial transfer function per bin.
+        power_orig : NDArray[np.floating], optional
+            Original mock 1D LOS spectrum (when ``return_power_1d=True``).
+        power_cleaned : NDArray[np.floating], optional
+            Cleaned-mock 1D LOS cross-power (when ``return_power_1d=True``).
+        """
+        from .los import estimate_1d_power, resample_sightlines
+
+        edges = (
+            self.k1dbins if kpar_edges is None else np.asarray(kpar_edges, dtype=float)
+        )
+        if edges is None:
+            raise ValueError(
+                "kpar_edges must be provided (or set k1dbins on RadialTransferFunction)"
+            )
+        mock_orig = np.asarray(mock_data, dtype=float)
+        mock_clean = self.clean_mock(mock_orig, cleaned_data=cleaned_data)
+
+        w_hi_src = self.map_weights if map_weights is None else map_weights
+        w_hi = self._resolve_cube_weights(w_hi_src, mock_orig.shape, "map_weights")
+        if w_hi is not None:
+            hi_orig = mock_orig * w_hi
+            hi_clean = mock_clean * w_hi
+        else:
+            hi_orig = mock_orig
+            hi_clean = mock_clean
+
+        flat_orig = hi_orig.reshape(-1, hi_orig.shape[-1])
+        flat_clean = hi_clean.reshape(-1, hi_clean.shape[-1])
+
+        if mock_data_2 is not None:
+            gal_arr = np.asarray(mock_data_2, dtype=float)
+            if gal_arr.shape != mock_orig.shape:
+                raise ValueError(
+                    f"mock_data_2 shape {gal_arr.shape} does not match "
+                    f"mock_data shape {mock_orig.shape}"
+                )
+            flat_gal = gal_arr.reshape(-1, gal_arr.shape[-1])
+        else:
+            flat_gal = None
+
+        w_row = self._resolve_sightline_weights(
+            flat_orig,
+            flat_clean,
+            mock_orig.shape,
+            flat_other=flat_gal,
+            has_map_weights=(w_hi is not None),
+        )
+
+        if self._chi_ch_input is not None:
+            orig_u = resample_sightlines(flat_orig, self._chi_ch_input, self.chi_u)
+            clean_u = resample_sightlines(flat_clean, self._chi_ch_input, self.chi_u)
+            gal_u = (
+                None
+                if flat_gal is None
+                else resample_sightlines(flat_gal, self._chi_ch_input, self.chi_u)
+            )
+        else:
+            orig_u = flat_orig
+            clean_u = flat_clean
+            gal_u = flat_gal
+
+        if gal_u is None:
+            meas_orig = estimate_1d_power(
+                orig_u,
+                self.dchi_u,
+                edges,
+                weights_1=w_row,
+                taper=self.taper,
+                which="auto_1",
+            )
+            meas_cross = estimate_1d_power(
+                clean_u,
+                self.dchi_u,
+                edges,
+                data_2=orig_u,
+                weights_1=w_row,
+                weights_2=w_row,
+                taper=self.taper,
+                which="cross",
+            )
+        else:
+            meas_orig = estimate_1d_power(
+                orig_u,
+                self.dchi_u,
+                edges,
+                data_2=gal_u,
+                weights_1=w_row,
+                weights_2=w_row,
+                taper=self.taper,
+                which="cross",
+            )
+            meas_cross = estimate_1d_power(
+                clean_u,
+                self.dchi_u,
+                edges,
+                data_2=gal_u,
+                weights_1=w_row,
+                weights_2=w_row,
+                taper=self.taper,
+                which="cross",
+            )
+        p_orig = np.asarray(meas_orig.power1d, dtype=float)
+        p_cross = np.asarray(meas_cross.power1d, dtype=float)
+        k1deff = np.asarray(meas_orig.k1deff, dtype=float)
+        tf = np.divide(
+            p_cross,
+            p_orig,
+            out=np.full_like(p_orig, np.nan, dtype=float),
+            where=np.isfinite(p_orig) & (p_orig != 0.0),
+        )
+        if include_geometric:
+            occ = meas_orig.nmodes > 0
+            geom = np.full_like(tf, np.nan, dtype=float)
+            if np.any(occ):
+                geom[occ] = self.geometric_transfer(k1deff[occ])
+            tf = tf * geom
+        if return_power_1d:
+            return k1deff, tf, p_orig, p_cross
+        return k1deff, tf
+
+    def set_cleaning_transfer(
+        self,
+        kpar: ArrayLike,
+        tf_clean: ArrayLike,
+        *,
+        zero_dc: bool = True,
+    ) -> "RadialTransferFunction":
+        """
+        Attach an empirical cleaning transfer :math:`T_{\rm clean}(k_\\parallel)`.
+
+        Once set, :meth:`cleaning_transfer` returns the interpolated
+        :math:`T_{\rm clean}(k_\\parallel)` (with a linear ramp from
+        :math:`T_{\rm clean}(0) = 0` when ``zero_dc=True`` and a constant
+        high-:math:`k_\\parallel` plateau), and :meth:`transfer` returns
+        :math:`T_{\rm geom}(k_\\parallel)\\, T_{\rm clean}(k_\\parallel)`,
+        allowing :class:`meer21cm.los.LineOfSightPowerSpectrum` and
+        :class:`meer21cm.stack.Stacking` to apply the empirical cleaning
+        transfer automatically.
+        """
+        k_arr = np.asarray(kpar, dtype=float).ravel()
+        t_arr = np.asarray(tf_clean, dtype=float).ravel()
+        if k_arr.size < 1 or k_arr.shape != t_arr.shape:
+            raise ValueError(
+                "kpar and tf_clean must be non-empty 1-D arrays of equal size"
+            )
+        good = np.isfinite(k_arr) & np.isfinite(t_arr)
+        if not np.any(good):
+            raise ValueError("kpar and tf_clean must contain at least one finite entry")
+        order = np.argsort(k_arr[good])
+        self._empirical_kpar = k_arr[good][order]
+        self._empirical_tf_clean = t_arr[good][order]
+        self._empirical_zero_dc = bool(zero_dc)
+        return self
+
+    def cleaning_transfer(
+        self, k: ArrayLike, *, zero_dc: bool | None = None
+    ) -> NDArray[np.floating]:
+        r"""
+        Empirical foreground-cleaning transfer :math:`T_{\rm clean}(k_\parallel)`
+        alone (without the geometric channelisation/regridding factor
+        :math:`T_{\rm geom}`).
+
+        Intended for forward models that already integrate channelisation
+        analytically, such as :meth:`meer21cm.stack.Stacking.model_1d_stack`
+        and :meth:`meer21cm.stack.Stacking.model_3d_stack`. When no empirical
+        cleaning transfer has been attached via :meth:`set_cleaning_transfer`,
+        returns ones.
+
+        Parameters
+        ----------
+        k : ArrayLike
+            Line-of-sight wavenumbers in Mpc^-1.
+        zero_dc : bool, optional
+            If True, pin :math:`T_{\rm clean}(0) = 0` with a linear ramp up to
+            the lowest measured bin (defaults to the ``zero_dc`` flag passed to
+            :meth:`set_cleaning_transfer`, which defaults to ``True``).
+
+        Returns
+        -------
+        NDArray[np.floating]
+            Evaluated :math:`T_{\rm clean}(k_\parallel)` with the shape of
+            ``np.atleast_1d(k).ravel()``.
+        """
+        k_arr = np.atleast_1d(np.asarray(k, dtype=float)).ravel()
+        if self._empirical_kpar is None or self._empirical_tf_clean is None:
+            return np.ones_like(k_arr, dtype=float)
+        use_zero_dc = self._empirical_zero_dc if zero_dc is None else bool(zero_dc)
+        k_knots = self._empirical_kpar
+        t_knots = self._empirical_tf_clean
+        if use_zero_dc and k_knots[0] > 0.0:
+            k_knots = np.concatenate(([0.0], k_knots))
+            t_knots = np.concatenate(([0.0], t_knots))
+            return np.interp(k_arr, k_knots, t_knots, left=0.0, right=t_knots[-1])
+        return np.interp(k_arr, k_knots, t_knots, left=t_knots[0], right=t_knots[-1])
+
+    def get_mock_instance_attr_dict(
+        self,
+        ps,
+        seed: int,
+        *,
+        highres_sim: int | None = None,
+        upres_transverse: float = 4,
+        upres_radial: float = 4,
+        parallel_plane: bool = True,
+        rsd_from_field: bool = False,
+    ) -> dict:
+        """Build a pickleable :class:`MockSimulation` attribute dict from ``ps``."""
+        attr_dict = {}
+        skymap = getattr(ps, "skymap", None)
+        is_healpix = getattr(skymap, "format", "wcs") == "healpix"
+        skip_attrs = {"wproj", "num_pix_x", "num_pix_y"} if is_healpix else {"hp_nside"}
+        for attr in _RADIAL_MOCK_ATTRS:
+            if attr in skip_attrs:
+                continue
+            try:
+                val = getattr(ps, attr, None)
+            except KeyError:
+                val = None
+            if val is not None:
+                attr_dict[attr] = val
+        attr_dict["seed"] = seed
+        nu_min = getattr(ps, "nu_min", None)
+        nu_max = getattr(ps, "nu_max", None)
+        if nu_min is not None:
+            attr_dict["nu_min"] = nu_min
+        if nu_max is not None:
+            attr_dict["nu_max"] = nu_max
+        attr_dict["highres_sim"] = highres_sim
+        attr_dict["parallel_plane"] = parallel_plane
+        attr_dict["rsd_from_field"] = rsd_from_field
+        attr_dict["downres_factor_radial"] = 1.0 / float(upres_radial)
+        attr_dict["downres_factor_transverse"] = 1.0 / float(upres_transverse)
+        hs = highres_sim if highres_sim is not None else 1
+        kmax = getattr(ps, "kmax", None)
+        if kmax is not None:
+            attr_dict["kmax"] = kmax * hs
+        num_kpoints = getattr(ps, "num_kpoints", None)
+        if num_kpoints is not None:
+            attr_dict["num_kpoints"] = num_kpoints * hs
+        return attr_dict
+
+    def get_arg_list_for_parallel(
+        self,
+        ps,
+        seed_list,
+        *,
+        type: str = "auto",
+        kpar_edges: ArrayLike | None = None,
+        include_geometric: bool = True,
+        return_power_1d: bool = False,
+        unmask_during_mock: bool = False,
+        mock_directory: str | None = None,
+        convolve_loaded_mock: bool = False,
+        hi_stem: str = "HI_mock_",
+        gal_cat: str | None = None,
+        gal_stem: str = "gal_mock_",
+        discrete_source_dndz=None,
+        centre_pixels: bool = True,
+        highres_sim: int | None = None,
+        upres_transverse: float = 4,
+        upres_radial: float = 4,
+        parallel_plane: bool = True,
+        rsd_from_field: bool = False,
+    ) -> list[tuple]:
+        """Build pickleable argument tuples for :func:`run_radial_tf_calculation`."""
+        mode = str(type).lower()
+        if mode not in ("auto", "cross"):
+            raise ValueError(f"type must be 'auto' or 'cross', got {type!r}")
+        edges = (
+            self.k1dbins if kpar_edges is None else np.asarray(kpar_edges, dtype=float)
+        )
+        if edges is None:
+            raise ValueError(
+                "kpar_edges must be provided (or set k1dbins on RadialTransferFunction)"
+            )
+        cleaned_data = self.get_cleaned_data()
+        ra_range = getattr(ps, "ra_range", None)
+        dec_range = getattr(ps, "dec_range", None)
+        arg_list = []
+        for seed in seed_list:
+            mock_attr_dict = self.get_mock_instance_attr_dict(
+                ps,
+                seed,
+                highres_sim=highres_sim,
+                upres_transverse=upres_transverse,
+                upres_radial=upres_radial,
+                parallel_plane=parallel_plane,
+                rsd_from_field=rsd_from_field,
+            )
+            if mode == "cross":
+                if hasattr(ps, "ra_gal") and ps.ra_gal is not None:
+                    mock_attr_dict.setdefault(
+                        "num_discrete_source", int(np.asarray(ps.ra_gal).size)
+                    )
+                if (
+                    hasattr(ps, "num_discrete_source")
+                    and ps.num_discrete_source is not None
+                ):
+                    mock_attr_dict["num_discrete_source"] = int(ps.num_discrete_source)
+            arg_list.append(
+                (
+                    mock_attr_dict,
+                    self.chi_u,
+                    self.dchi_u,
+                    edges,
+                    self._chi_ch_input,
+                    (
+                        None
+                        if self.dchi_ch is None
+                        else self.dchi_ch[np.argsort(np.argsort(self._chi_ch_input))]
+                    ),
+                    self.dchi_vox,
+                    self.taper,
+                    self.N_fg,
+                    self.R_mat,
+                    self.uncleaned_data,
+                    self.pca_map_weights,
+                    self.mean_center_map,
+                    self.project_combined,
+                    self.subtract_cleaned_data,
+                    self.mock_dilution,
+                    self.sightline_weights,
+                    include_geometric,
+                    return_power_1d,
+                    unmask_during_mock,
+                    ra_range,
+                    dec_range,
+                    mock_directory,
+                    convolve_loaded_mock,
+                    hi_stem,
+                    cleaned_data,
+                    self.mock_amplitude,
+                    self.map_weights,
+                    self.random_counts,
+                    mode,
+                    gal_cat,
+                    gal_stem,
+                    discrete_source_dndz,
+                    centre_pixels,
+                )
+            )
+        return arg_list
+
+    def run(
+        self,
+        ps,
+        seed_list,
+        *,
+        type: str = "auto",
+        kpar_edges: ArrayLike | None = None,
+        include_geometric: bool = True,
+        return_power_1d: bool = False,
+        pool: str = "multiprocessing",
+        num_process: int | None = None,
+        unmask_during_mock: bool = False,
+        mock_directory: str | None = None,
+        convolve_loaded_mock: bool = False,
+        hi_stem: str = "HI_mock_",
+        gal_cat: str | None = None,
+        gal_stem: str = "gal_mock_",
+        discrete_source_dndz=None,
+        centre_pixels: bool = True,
+        highres_sim: int | None = None,
+        upres_transverse: float = 4,
+        upres_radial: float = 4,
+        parallel_plane: bool = True,
+        rsd_from_field: bool = False,
+    ) -> list:
+        """
+        Run the numerical radial transfer calculation across ``seed_list`` in parallel.
+
+        Mirrors :meth:`TransferFunction.run`, sharing seed-independent arrays
+        (including the precomputed ``cleaned_data`` cube :math:`R_d\\,d` and
+        ``random_counts`` :math:`R`) once per worker process via
+        :func:`_init_tf_worker`.
+
+        Parameters
+        ----------
+        ps : object
+            :class:`~meer21cm.stack.Stacking`,
+            :class:`~meer21cm.los.LineOfSightPowerSpectrum`,
+            :class:`~meer21cm.power.PowerSpectrum`, or
+            :class:`~meer21cm.mock.MockSimulation` supplying survey and
+            cosmology settings for mock generation.
+        seed_list : sequence of int
+            Seeds for the mock realisations.
+        type : {'auto', 'cross'}, default 'auto'
+            ``'auto'`` correlates HI against HI; ``'cross'`` correlates HI
+            against the footprint-matched painted mock galaxy cube
+            :math:`g_m = D_m - \\alpha_m R`.
+        kpar_edges : ArrayLike, default None
+            :math:`k_\\parallel` bin edges in Mpc^-1 (defaults to ``self.k1dbins``).
+        include_geometric : bool, default True
+            Return total radial transfer :math:`T_{\\rm geom} T_{\\rm clean}`
+            (True) or cleaning-only transfer :math:`T_{\\rm clean}` (False).
+        return_power_1d : bool, default False
+            Include ``(power_orig, power_cleaned)`` per seed.
+        pool : {'multiprocessing', 'mpi'}, default 'multiprocessing'
+            Parallel execution pool.
+        num_process : int, default None
+            Number of worker processes.
+
+        Returns
+        -------
+        results_arr : list
+            One sublist per seed: ``[tf_1d]`` or
+            ``[tf_1d, power_orig, power_cleaned]``.
+        """
+        if pool == "multiprocessing":
+            pool_func = Pool
+        elif pool == "mpi":
+            from mpi4py.futures import MPIPoolExecutor
+
+            pool_func = MPIPoolExecutor
+        else:
+            raise ValueError(f"Invalid pool: {pool}")
+        seed_list = list(seed_list)
+        if len(seed_list) == 0:
+            return []
+        shared_args = self.get_arg_list_for_parallel(
+            ps,
+            [seed_list[0]],
+            type=type,
+            kpar_edges=kpar_edges,
+            include_geometric=include_geometric,
+            return_power_1d=return_power_1d,
+            unmask_during_mock=unmask_during_mock,
+            mock_directory=mock_directory,
+            convolve_loaded_mock=convolve_loaded_mock,
+            hi_stem=hi_stem,
+            gal_cat=gal_cat,
+            gal_stem=gal_stem,
+            discrete_source_dndz=discrete_source_dndz,
+            centre_pixels=centre_pixels,
+            highres_sim=highres_sim,
+            upres_transverse=upres_transverse,
+            upres_radial=upres_radial,
+            parallel_plane=parallel_plane,
+            rsd_from_field=rsd_from_field,
+        )[0]
+        with pool_func(
+            num_process,
+            initializer=_init_tf_worker,
+            initargs=(run_radial_tf_calculation, shared_args),
+        ) as work_pool:
+            return list(work_pool.map(_run_tf_worker_for_seed, seed_list))
+
     # -- public --------------------------------------------------------
+    def geometric_transfer(self, k: ArrayLike) -> NDArray[np.floating]:
+        r"""
+        Map-making radial transfer :math:`|T_{\rm geom}(k)|^2` (channelisation
+        and regridding only, without ``clean_matrix`` or empirical cleaning).
+        """
+        return self._plane_wave_transfer(k, apply_clean_matrix=False)
+
     def transfer(self, k: ArrayLike) -> NDArray[np.floating]:
         """
         Power transfer :math:`|T(k)|^2` at the requested wavenumbers.
+
+        When an empirical cleaning transfer has been attached via
+        :meth:`set_cleaning_transfer`, returns
+        :math:`T_{\\rm geom}(k)\\, T_{\\rm clean}(k)`. Otherwise evaluates the
+        deterministic plane-wave chain (including ``clean_matrix`` when set).
 
         Parameters
         ----------
@@ -1902,20 +3422,14 @@ class RadialTransferFunction:
         Returns
         -------
         NDArray[np.floating]
-            ``|T(k)|^2``, with the same shape as ``k``.
+            ``|T(k)|^2``, with the same shape as ``np.atleast_1d(k).ravel()``.
         """
-        k_arr = np.atleast_1d(np.asarray(k, dtype=float)).ravel()
-        out = np.zeros(k_arr.size, dtype=float)
-        ref = np.exp(1j * np.outer(k_arr, self.chi_u))
-        for i, q in enumerate(k_arr):
-            if self.chi_ch is None:
-                sig = ref[i]
-            else:
-                sig = self._apply(np.exp(1j * q * self.voxel_grid()))
-            num = self._amplitude(sig, q)
-            den = self._amplitude(ref[i], q)
-            out[i] = np.abs(num / den) ** 2 if den != 0 else np.nan
-        return out
+        if self._empirical_kpar is not None and self._empirical_tf_clean is not None:
+            k_arr = np.atleast_1d(np.asarray(k, dtype=float)).ravel()
+            geom = self.geometric_transfer(k_arr)
+            clean = self.cleaning_transfer(k_arr)
+            return geom * clean
+        return self._plane_wave_transfer(k, apply_clean_matrix=True)
 
     def __call__(self, k: ArrayLike) -> NDArray[np.floating]:
         return self.transfer(k)

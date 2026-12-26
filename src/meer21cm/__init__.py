@@ -20,7 +20,12 @@ __all__ = [
     "WindowedMultipoleModel",
     "DiscreteShellWindowMatrix",
     "LineOfSightPowerSpectrum",
+    "TransverseProjectionModel",
     "RadialTransferFunction",
+    "Stacking",
+    "CompiledStackingModel",
+    "CompiledPowerSpectrumModel",
+    "CompiledMultipoleModel",
 ]
 
 
@@ -36,7 +41,15 @@ _LAZY_ATTRS = {
         "DiscreteShellWindowMatrix",
     ),
     "LineOfSightPowerSpectrum": ("meer21cm.los", "LineOfSightPowerSpectrum"),
+    "TransverseProjectionModel": ("meer21cm.los_model", "TransverseProjectionModel"),
     "RadialTransferFunction": ("meer21cm.transfer", "RadialTransferFunction"),
+    "Stacking": ("meer21cm.stack", "Stacking"),
+    "CompiledStackingModel": ("meer21cm.stack", "CompiledStackingModel"),
+    "CompiledPowerSpectrumModel": (
+        "meer21cm.compiled",
+        "CompiledPowerSpectrumModel",
+    ),
+    "CompiledMultipoleModel": ("meer21cm.compiled", "CompiledMultipoleModel"),
 }
 
 

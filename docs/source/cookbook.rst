@@ -21,6 +21,7 @@ Theory Recipes
     cookbook/survey_dimension
     cookbook/mode_mixing
     cookbook/obs_effect_model
+    cookbook/compiled_power_inference
 
 Data Analysis Recipes
 ---------------------
@@ -31,6 +32,13 @@ Data Analysis Recipes
     cookbook/2019_Lband
     cookbook/check_noiselike
     cookbook/jackknife
+
+Line-of-Sight & Stacking Recipes
+--------------------------------
+.. toctree::
+    :maxdepth: 1
+
+    cookbook/los_and_stacking
 
 Mock Recipes
 ------------

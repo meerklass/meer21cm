@@ -535,8 +535,14 @@ def test_los_constructor_validation():
         _small_los(kperp_edges=np.ones((2, 2)))
     with pytest.raises(ValueError, match="kperp_edges must be a 1-D array"):
         _small_los(kperp_edges=np.array([0.1]))
+    with pytest.raises(ValueError, match="beam_mode"):
+        _small_los(beam_mode="airy")
     with pytest.raises(ValueError, match="radial_transfer must be"):
         _small_los(radial_transfer="none")
+    los = _small_los(kperp_edges=np.linspace(0.0, 0.3, 17))
+    km, mm = los.build_model_mesh(np.array([0.02, 0.05]))
+    assert km.shape == (16, 2) and mm.shape == (16, 2)
+    assert np.array_equal(los.kmode, km) and np.array_equal(los.mumode, mm)
 
 
 def test_los_geometry():
@@ -797,6 +803,114 @@ def test_los_from_power_spectrum_defaults():
     )
     assert overridden.tracer_bias_1 == 2.0
     assert overridden.k1dbins is None
+
+
+def test_los_tagging_cache_hits_and_invalidation(monkeypatch):
+    """Varying bias/omega_hi/sigma_v/beam reuses pixel windows and matter power."""
+    import meer21cm.los_model as los_model_mod
+
+    kpar = np.array([0.02, 0.06, 0.14])
+    los = _small_los(
+        sigma_beam_ch=0.5,
+        n_chi=3,
+        n_kperp=32,
+        tracer_bias_1=1.2,
+        sigma_v_1=150.0,
+        mean_amp_1="average_hi_temp",
+    )
+
+    pix_calls = 0
+    orig_az = los_model_mod.azimuthal_pixel_window
+
+    def spy_az(*args, **kwargs):
+        nonlocal pix_calls
+        pix_calls += 1
+        return orig_az(*args, **kwargs)
+
+    pm_calls = 0
+    orig_pm = los.matter_power_spectrum_fnc
+
+    def spy_pm(k):
+        nonlocal pm_calls
+        pm_calls += 1
+        return orig_pm(k)
+
+    monkeypatch.setattr(los_model_mod, "azimuthal_pixel_window", spy_az)
+    monkeypatch.setattr(los, "_matter_power_spectrum_fnc", spy_pm)
+
+    p0 = los.model_1d_power(kpar=kpar)
+    assert pix_calls == 3
+    assert pm_calls == 1
+
+    # Varying tracer/beam parameters must NOT recompute pixel windows or P_m(k)
+    los.omega_hi = 1.1e-3
+    los.tracer_bias_1 = 1.8
+    los.sigma_v_1 = 300.0
+    los.sigma_beam_ch = 0.8
+    p1 = los.model_1d_power(kpar=kpar)
+    assert pix_calls == 3
+    assert pm_calls == 1
+    assert not np.allclose(p1, p0)
+
+    fresh = _small_los(
+        sigma_beam_ch=0.8,
+        n_chi=3,
+        n_kperp=32,
+        omega_hi=1.1e-3,
+        tracer_bias_1=1.8,
+        sigma_v_1=300.0,
+        mean_amp_1="average_hi_temp",
+    )
+    assert np.allclose(p1, fresh.model_1d_power(kpar=kpar), rtol=1e-13, atol=0.0)
+
+    # Grid/taper/beam_mode/kperp_edges mutations invalidate and match fresh instances
+    los.kperp_edges = np.linspace(0.0, 0.25, 17)
+    assert los._los_pixel_window_nodes is None
+    p2 = los.model_1d_power(kpar=kpar)
+    fresh2 = _small_los(
+        sigma_beam_ch=0.8,
+        n_chi=3,
+        kperp_edges=np.linspace(0.0, 0.25, 17),
+        omega_hi=1.1e-3,
+        tracer_bias_1=1.8,
+        sigma_v_1=300.0,
+        mean_amp_1="average_hi_temp",
+    )
+    assert np.allclose(p2, fresh2.model_1d_power(kpar=kpar), rtol=1e-13, atol=0.0)
+
+    los.beam_power = 1.0
+    los.beam_mode = "discrete"
+    p3 = los.model_1d_power(kpar=kpar)
+    fresh3 = _small_los(
+        sigma_beam_ch=0.8,
+        n_chi=3,
+        kperp_edges=np.linspace(0.0, 0.25, 17),
+        omega_hi=1.1e-3,
+        tracer_bias_1=1.8,
+        sigma_v_1=300.0,
+        mean_amp_1="average_hi_temp",
+        beam_power=1.0,
+        beam_mode="discrete",
+    )
+    assert np.allclose(p3, fresh3.model_1d_power(kpar=kpar), rtol=1e-13, atol=0.0)
+
+    # Setter validation errors
+    with pytest.raises(ValueError, match="over"):
+        los.over = 0
+    with pytest.raises(ValueError, match="n_chi"):
+        los.n_chi = 0
+    with pytest.raises(ValueError, match="n_kperp"):
+        los.n_kperp = 4
+    with pytest.raises(ValueError, match="beam_power"):
+        los.beam_power = -1.0
+    with pytest.raises(ValueError, match="beam_mode"):
+        los.beam_mode = "airy"
+    with pytest.raises(ValueError, match="kperp_edges"):
+        los.kperp_edges = [0.1]
+    with pytest.raises(ValueError, match="radial_transfer"):
+        los.radial_transfer = "bad"
+    los.kperp_edges = None
+    assert los.kperp_edges.size == los.n_kperp + 1
 
 
 def test_los_radial_auto_kaiser_end_to_end(kaiser_maps):

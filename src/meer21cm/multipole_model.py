@@ -858,3 +858,36 @@ class WindowedMultipoleModel(ModelPowerSpectrum):
             "ells": raw["ells"],
             "window_applied": False,
         }
+
+    def compile_model(
+        self,
+        *,
+        which: str = "auto_1",
+        k_in: ArrayLike | None = None,
+        ells: Sequence[int] | None = None,
+        nmu: int = 64,
+        apply_window: bool = True,
+        include_mean_amp: bool = True,
+        vary_ap: bool = False,
+    ):
+        """Compile a standalone, pickle-safe :class:`~meer21cm.compiled.CompiledMultipoleModel`.
+
+        Pre-computes Gauss--Legendre quadrature weights, optional window matrix
+        multiplication, and fixed- or varying-AP matter power spectrum tables
+        for sub-millisecond batched evaluation.
+
+        See :meth:`meer21cm.compiled.CompiledMultipoleModel.from_multipole_model`
+        for full parameter documentation.
+        """
+        from .compiled import CompiledMultipoleModel
+
+        return CompiledMultipoleModel.from_multipole_model(
+            self,
+            which=which,
+            k_in=k_in,
+            ells=ells,
+            nmu=nmu,
+            apply_window=apply_window,
+            include_mean_amp=include_mean_amp,
+            vary_ap=vary_ap,
+        )

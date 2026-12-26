@@ -65,13 +65,23 @@ from typing import Callable
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from .los_model import (
+    TransverseProjectionModel,
+    azimuthal_pixel_window,
+    beam_window,
+    channel_comoving_distances,
+    channel_comoving_widths,
+    chi_nodes_and_weights,
+    pixel_window_power,
+)
 from .model import ModelPowerSpectrum
 from .transfer import RadialTransferFunction
-from .util import f_21, periodic_hann, taper_values
+from .util import periodic_hann, tagging, taper_values
 
 __all__ = [
     "LineOfSightMeasurement",
     "LineOfSightPowerSpectrum",
+    "TransverseProjectionModel",
     "azimuthal_pixel_window_power",
     "beam_window_power",
     "estimate_1d_power",
@@ -80,8 +90,6 @@ __all__ = [
     "resample_sightlines",
     "uniform_comoving_grid",
 ]
-
-_DEG2RAD = np.pi / 180.0
 
 LOSWhich = str
 """Tracer combination: ``"auto_1"``, ``"auto_2"`` or ``"cross"``."""
@@ -187,43 +195,11 @@ def resample_sightlines(
     return out.reshape(data.shape[:-1] + (chi_u_arr.size,))
 
 
-def _sinc(x: ArrayLike) -> NDArray[np.floating]:
-    r"""``sin(x)/x`` with the ``x -> 0`` limit (``np.sinc(x / pi)``)."""
-    return np.sinc(np.asarray(x, dtype=float) / np.pi)
-
-
-def pixel_window_power(
-    kx: ArrayLike, ky: ArrayLike, dperp: float
-) -> NDArray[np.floating]:
-    r"""
-    Power window of a square pixel top-hat on the box Fourier grid.
-
-    .. math::
-
-        |W_\perp|^2 = \mathrm{sinc}^2(k_x D_\perp / 2)\,
-                      \mathrm{sinc}^2(k_y D_\perp / 2)
-
-    Parameters
-    ----------
-    kx, ky : ArrayLike
-        Transverse wavenumbers, in Mpc^-1.
-    dperp : float
-        Comoving side of the pixel, in Mpc.
-
-    Returns
-    -------
-    NDArray[np.floating]
-        The power window, with the broadcast shape of ``kx`` and ``ky``.
-    """
-    return (
-        _sinc(np.asarray(kx, dtype=float) * dperp / 2.0) ** 2
-        * _sinc(np.asarray(ky, dtype=float) * dperp / 2.0) ** 2
-    )
-
-
 def beam_window_power(kperp: ArrayLike, sigma_b: float) -> NDArray[np.floating]:
     r"""
     Power window of an achromatic Gaussian beam.
+
+    Thin alias of :func:`meer21cm.los_model.beam_window` with ``power=2``.
 
     Parameters
     ----------
@@ -237,7 +213,7 @@ def beam_window_power(kperp: ArrayLike, sigma_b: float) -> NDArray[np.floating]:
     NDArray[np.floating]
         ``exp(-k_perp^2 sigma_b^2)``.
     """
-    return np.exp(-(np.asarray(kperp, dtype=float) ** 2) * float(sigma_b) ** 2)
+    return beam_window(kperp, sigma_b, power=2.0)
 
 
 def azimuthal_pixel_window_power(
@@ -246,16 +222,14 @@ def azimuthal_pixel_window_power(
     r"""
     Azimuthally averaged power window of a square pixel top-hat.
 
+    Thin alias of :func:`meer21cm.los_model.azimuthal_pixel_window` at zero
+    angular lag with ``pixel_power=2``:
+
     .. math::
 
         \langle \mathrm{sinc}^2(k_x D_\perp / 2)\,
         \mathrm{sinc}^2(k_y D_\perp / 2) \rangle_\phi ,
         \qquad k_x = k_\perp\cos\phi,\; k_y = k_\perp\sin\phi .
-
-    This is the correct transverse window for the one-dimensional
-    :math:`k_\perp` integral: for an isotropic :math:`P_{3D}` the cosine
-    depends on :math:`k_\perp` only, so the azimuthal integral acts on the
-    window alone.
 
     Parameters
     ----------
@@ -271,13 +245,7 @@ def azimuthal_pixel_window_power(
     NDArray[np.floating]
         The averaged power window, shape ``(len(kperp),)``.
     """
-    kperp_arr = np.atleast_1d(np.asarray(kperp, dtype=float))
-    u = kperp_arr * float(dperp)
-    phi = np.linspace(0.0, 2.0 * np.pi, int(n_phi), endpoint=False)
-    ux = u[:, None] * np.cos(phi)[None, :]
-    uy = u[:, None] * np.sin(phi)[None, :]
-    w = _sinc(0.5 * ux) ** 2 * _sinc(0.5 * uy) ** 2
-    return w.mean(axis=1)
+    return azimuthal_pixel_window(kperp, dperp, di=0, dj=0, n_phi=n_phi, pixel_power=2)
 
 
 # ---------------------------------------------------------------------------
@@ -544,37 +512,176 @@ class LineOfSightPowerSpectrum(ModelPowerSpectrum):
         kperp_max: float | None = None,
         include_pixel_window: bool = True,
         include_beam_window: bool = True,
+        beam_power: float = 2.0,
+        beam_mode: str = "continuous",
         radial_transfer: RadialTransferFunction | str | None = None,
         power_kmu_func: Callable[[NDArray, NDArray], NDArray] | None = None,
         **params,
     ):
         ModelPowerSpectrum.__init__(self, data=data, **params)
 
+        self._chi_ch = None
+        self._dchi_ch = None
+        self._chi_u = None
+        self._dchi_u = None
+        self._los_pixel_window_nodes = None
+        self._kperp_edges = None
+
         self.k1dbins = None if k1dbins is None else np.asarray(k1dbins, dtype=float)
         self.taper = taper
         self.over = int(over)
         self.n_chi = int(n_chi)
-        if int(n_kperp) < 8:
-            raise ValueError("n_kperp must be at least 8")
         self.n_kperp = int(n_kperp)
         self.kperp_max = None if kperp_max is None else float(kperp_max)
-        self._kperp_edges = (
-            None if kperp_edges is None else np.asarray(kperp_edges, dtype=float)
-        )
-        if self._kperp_edges is not None and (
-            self._kperp_edges.ndim != 1 or self._kperp_edges.size < 2
-        ):
-            raise ValueError("kperp_edges must be a 1-D array with at least two edges")
+        if kperp_edges is not None:
+            self.kperp_edges = kperp_edges
         self.include_pixel_window = bool(include_pixel_window)
         self.include_beam_window = bool(include_beam_window)
-        if isinstance(radial_transfer, str) and radial_transfer != "auto":
-            raise ValueError(
-                "radial_transfer must be a RadialTransferFunction, None or 'auto'"
-            )
+        self.beam_power = float(beam_power)
+        self.beam_mode = str(beam_mode)
         self.radial_transfer = radial_transfer
         self.power_kmu_func = power_kmu_func
 
         self.data_2 = None if data_2 is None else np.asarray(data_2, dtype=float)
+
+    # -- validated settings with cache invalidation --------------------
+    @property
+    def taper(self):
+        """Line-of-sight taper window specification."""
+        return self._taper
+
+    @taper.setter
+    def taper(self, value) -> None:
+        self._taper = value
+        self._clean_tagged_cache("los_taper")
+
+    @property
+    def over(self) -> int:
+        """Oversampling factor of ``chi_u`` relative to median channel spacing."""
+        return self._over
+
+    @over.setter
+    def over(self, value: int) -> None:
+        val = int(value)
+        if val < 1:
+            raise ValueError(f"over must be >= 1, got {value!r}")
+        self._over = val
+        self._clean_tagged_cache("los_grid")
+
+    @property
+    def n_chi(self) -> int:
+        """Number of comoving distance nodes for band-averaging the transverse window."""
+        return self._n_chi
+
+    @n_chi.setter
+    def n_chi(self, value: int) -> None:
+        val = int(value)
+        if val < 1:
+            raise ValueError(f"n_chi must be >= 1, got {value!r}")
+        self._n_chi = val
+        self._clean_tagged_cache("los_grid")
+
+    @property
+    def n_kperp(self) -> int:
+        """Number of uniform :math:`k_\\perp` integration bins."""
+        return self._n_kperp
+
+    @n_kperp.setter
+    def n_kperp(self, value: int) -> None:
+        val = int(value)
+        if val < 8:
+            raise ValueError("n_kperp must be at least 8")
+        self._n_kperp = val
+        self._clean_tagged_cache("los_grid")
+
+    @property
+    def kperp_max(self) -> float | None:
+        """Optional upper edge of the :math:`k_\\perp` integration grid, in Mpc^-1."""
+        return self._kperp_max
+
+    @kperp_max.setter
+    def kperp_max(self, value: float | None) -> None:
+        self._kperp_max = None if value is None else float(value)
+        self._clean_tagged_cache("los_grid")
+
+    @property
+    def include_pixel_window(self) -> bool:
+        """Include the square-pixel top-hat window in the transverse projection."""
+        return self._include_pixel_window
+
+    @include_pixel_window.setter
+    def include_pixel_window(self, value: bool) -> None:
+        self._include_pixel_window = bool(value)
+        self._clean_tagged_cache("los_grid")
+
+    @property
+    def include_beam_window(self) -> bool:
+        """Include the Gaussian dish beam in the transverse projection."""
+        return self._include_beam_window
+
+    @include_beam_window.setter
+    def include_beam_window(self, value: bool) -> None:
+        self._include_beam_window = bool(value)
+        self._clean_tagged_cache("beam")
+
+    @property
+    def beam_power(self) -> float:
+        """Exponent of the Gaussian dish beam window (2 for auto, 1 for cross)."""
+        return self._beam_power
+
+    @beam_power.setter
+    def beam_power(self, value: float) -> None:
+        val = float(value)
+        if val < 0.0:
+            raise ValueError(f"beam_power must be non-negative, got {value!r}")
+        self._beam_power = val
+        self._clean_tagged_cache("beam")
+
+    @property
+    def beam_mode(self) -> str:
+        """Beam representation: ``'continuous'`` or ``'discrete'``."""
+        return self._beam_mode
+
+    @beam_mode.setter
+    def beam_mode(self, value: str) -> None:
+        mode = str(value)
+        if mode not in ("continuous", "discrete"):
+            raise ValueError(
+                f"beam_mode must be 'continuous' or 'discrete', got {value!r}"
+            )
+        self._beam_mode = mode
+        self._clean_tagged_cache("beam")
+
+    @property
+    def radial_transfer(self) -> RadialTransferFunction | str | None:
+        """Radial transfer function (``None``, ``'auto'``, or :class:`RadialTransferFunction`)."""
+        return self._radial_transfer
+
+    @radial_transfer.setter
+    def radial_transfer(self, value: RadialTransferFunction | str | None) -> None:
+        if isinstance(value, str) and value != "auto":
+            raise ValueError(
+                "radial_transfer must be a RadialTransferFunction, None or 'auto'"
+            )
+        self._radial_transfer = value
+
+    @property
+    def _transverse_model(self) -> TransverseProjectionModel:
+        """Live :class:`~meer21cm.los_model.TransverseProjectionModel` bound to ``self``."""
+        return TransverseProjectionModel(
+            self,
+            n_chi=self.n_chi,
+            kperp_edges=self._kperp_edges,
+            n_kperp=self.n_kperp,
+            kperp_max=self.kperp_max,
+            include_pixel_window=self.include_pixel_window,
+            include_beam_window=self.include_beam_window,
+            pixel_power=2.0,
+            beam_power=self.beam_power,
+            beam_mode=self.beam_mode,
+            power_kmu_func=self.power_kmu_func,
+            enforce_first_zero=True,
+        )
 
     # -- data aliases --------------------------------------------------
     @property
@@ -586,34 +693,42 @@ class LineOfSightPowerSpectrum(ModelPowerSpectrum):
     def data_1(self, value: ArrayLike) -> None:
         self.data = value
 
-    # -- comoving geometry --------------------------------------------
+    # -- comoving geometry (tagged caches) -----------------------------
     @property
+    @tagging("nu", "cosmo_fid")
     def chi_ch(self) -> NDArray[np.floating]:
         """Comoving distance to each channel centre, in Mpc (fiducial cosmology)."""
-        z = np.asarray(self.z_ch, dtype=float)
-        return self.astropy_cosmo_fiducial.comoving_distance(z).to("Mpc").value
+        if self._chi_ch is None:
+            self._chi_ch = channel_comoving_distances(self)
+        return self._chi_ch
 
     @property
+    @tagging("nu", "cosmo_fid")
     def dchi_ch(self) -> NDArray[np.floating]:
         """Comoving width of each channel, in Mpc."""
-        nu = np.asarray(self.nu, dtype=float)
-        dnu = float(self.freq_resol)
-        z_hi = f_21 / (nu - 0.5 * dnu) - 1.0
-        z_lo = f_21 / (nu + 0.5 * dnu) - 1.0
-        chi = self.astropy_cosmo_fiducial.comoving_distance(
-            np.concatenate([z_hi, z_lo])
-        ).value
-        return np.abs(chi[: nu.size] - chi[nu.size :])
+        if self._dchi_ch is None:
+            self._dchi_ch = channel_comoving_widths(self)
+        return self._dchi_ch
 
     @property
+    @tagging("nu", "cosmo_fid", "los_grid")
     def chi_u(self) -> NDArray[np.floating]:
         """Uniform comoving grid on which the sightlines are analysed, in Mpc."""
-        return uniform_comoving_grid(self.chi_ch, over=self.over)[0]
+        if self._chi_u is None:
+            self._chi_u, self._dchi_u = uniform_comoving_grid(
+                self.chi_ch, over=self.over
+            )
+        return self._chi_u
 
     @property
+    @tagging("nu", "cosmo_fid", "los_grid")
     def dchi_u(self) -> float:
         """Spacing of :attr:`chi_u`, in Mpc."""
-        return float(uniform_comoving_grid(self.chi_ch, over=self.over)[1])
+        if self._dchi_u is None:
+            self._chi_u, self._dchi_u = uniform_comoving_grid(
+                self.chi_ch, over=self.over
+            )
+        return float(self._dchi_u)
 
     # -- map handling ---------------------------------------------------
     def _map_for(self, which: str) -> NDArray[np.floating]:
@@ -754,41 +869,46 @@ class LineOfSightPowerSpectrum(ModelPowerSpectrum):
     @property
     def kperp_edges(self) -> NDArray[np.floating]:
         """Edges of the :math:`k_\\perp` integration bins, in Mpc^-1."""
-        edges = self._kperp_edges
-        if edges is None:
-            dperp_min = (
-                np.sqrt(float(self.pixel_area)) * _DEG2RAD * float(self.chi_u.min())
-            )
-            kmax = self.kperp_max
-            if kmax is None:
-                kmax = 4.0 * np.pi / dperp_min
-            else:
-                kmax = float(kmax)
-                if kmax <= 2.0 * np.pi / dperp_min:
-                    raise ValueError(
-                        "kperp_max is below the first zero of the pixel "
-                        f"window ({2 * np.pi / dperp_min:.4f} Mpc^-1); the "
-                        "k_perp integral would be truncated."
-                    )
-            edges = np.linspace(0.0, kmax, self.n_kperp + 1)
-        if np.any(np.diff(edges) <= 0):
-            raise ValueError("kperp_edges must be strictly increasing")
-        return np.asarray(edges, dtype=float)
+        return self._transverse_model.kperp_edges_for(chi_min=float(self.chi_u.min()))
+
+    @kperp_edges.setter
+    def kperp_edges(self, value: ArrayLike | None) -> None:
+        if value is None:
+            self._kperp_edges = None
+        else:
+            edges_arr = np.asarray(value, dtype=float)
+            if edges_arr.ndim != 1 or edges_arr.size < 2:
+                raise ValueError(
+                    "kperp_edges must be a 1-D array with at least two edges"
+                )
+            self._kperp_edges = edges_arr
+        self._clean_tagged_cache("los_grid")
 
     def _chi_nodes(self) -> tuple[NDArray[np.floating], NDArray[np.floating]]:
         """Comoving radii across the band and their taper weights."""
         chi_u = self.chi_u
-        n = self.n_chi
-        edges = np.linspace(chi_u.min(), chi_u.max(), n + 1)
-        nodes = 0.5 * (edges[:-1] + edges[1:])
         w2 = _taper_values(self.taper, chi_u.size) ** 2
-        idx = np.clip(np.digitize(chi_u, edges) - 1, 0, n - 1)
-        weights = np.bincount(idx, weights=w2, minlength=n)[:n].astype(float)
-        if weights.sum() <= 0:
-            weights = np.ones(n)
-        return nodes, weights / weights.sum()
+        return chi_nodes_and_weights(chi_u, n_chi=self.n_chi, weights=w2)
 
-    def transverse_window(self) -> NDArray[np.floating]:
+    @property
+    @tagging("nu", "cosmo_fid", "skymap", "los_grid", "los_taper")
+    def los_pixel_window_nodes(
+        self,
+    ) -> tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]]:
+        """Cached per-node pixel window ``(nodes, weights, w_pix_nodes)`` at zero lag."""
+        if self._los_pixel_window_nodes is None:
+            chi_u = self.chi_u
+            w2 = _taper_values(self.taper, chi_u.size) ** 2
+            self._los_pixel_window_nodes = self._transverse_model.pixel_window_nodes(
+                di=0,
+                dj=0,
+                chi_grid=chi_u,
+                node_weights=w2,
+                kperp=self.kperp,
+            )
+        return self._los_pixel_window_nodes
+
+    def transverse_window(self, **kwargs) -> NDArray[np.floating]:
         r"""
         Band-averaged transverse power window on the :math:`k_\\perp` grid.
 
@@ -798,36 +918,20 @@ class LineOfSightPowerSpectrum(ModelPowerSpectrum):
             :math:`\langle \overline{W_\perp^2}\, W_{\\rm beam}^2 \rangle_\chi`,
             shape ``(n_kperp,)``.
         """
-        kperp = self.kperp
-        nodes, weights = self._chi_nodes()
-
-        sigma_b = None
-        if (
-            self.include_beam_window
-            and getattr(self, "sigma_beam_ch", None) is not None
-        ):
-            sigma_b = np.atleast_1d(np.asarray(self.sigma_beam_ch_in_mpc, dtype=float))
-            if sigma_b.size != np.size(self.chi_ch):
-                sigma_b = np.full(np.size(self.chi_ch), float(sigma_b.flat[0]))
-            sigma_b = np.abs(sigma_b)
-            # chi_ch follows the frequency axis and is descending for an
-            # ascending band. np.interp requires an ascending coordinate.
-            order = np.argsort(np.asarray(self.chi_ch, dtype=float))
-            chi_for_beam = np.asarray(self.chi_ch, dtype=float)[order]
-            sigma_b = sigma_b[order]
-
-        acc = np.zeros_like(kperp)
-        for node, wt in zip(nodes, weights):
-            w_node = np.ones_like(kperp)
-            if self.include_pixel_window:
-                dperp = np.sqrt(float(self.pixel_area)) * _DEG2RAD * float(node)
-                w_node = w_node * azimuthal_pixel_window_power(kperp, dperp)
-            if sigma_b is not None:
-                sb = float(np.interp(node, chi_for_beam, sigma_b))
-                w_node = w_node * beam_window_power(kperp, sb)
-            acc += wt * w_node
-
-        return acc
+        if not kwargs and self.beam_mode == "continuous":
+            nodes, weights, w_pix_nodes = self.los_pixel_window_nodes
+            beam_nodes = self._transverse_model.beam_window_nodes(
+                nodes, kperp=self.kperp
+            )
+            return np.einsum("c,ck,ck->k", weights, w_pix_nodes, beam_nodes)
+        chi_u = self.chi_u
+        w2 = _taper_values(self.taper, chi_u.size) ** 2
+        return self._transverse_model.transverse_window(
+            chi_grid=chi_u,
+            node_weights=w2,
+            kperp=self.kperp,
+            **kwargs,
+        )
 
     def build_model_mesh(
         self, kpar: ArrayLike
@@ -851,11 +955,7 @@ class LineOfSightPowerSpectrum(ModelPowerSpectrum):
         k_mesh, mu_mesh : NDArray[np.floating]
             Arrays of shape ``(n_kperp, len(kpar))``.
         """
-        kpar_arr = np.atleast_1d(np.asarray(kpar, dtype=float)).ravel()
-        k_mesh = np.sqrt(self.kperp[:, None] ** 2 + kpar_arr[None, :] ** 2)
-        mu_mesh = np.broadcast_to(kpar_arr[None, :], k_mesh.shape) / np.maximum(
-            k_mesh, 1e-12
-        )
+        k_mesh, mu_mesh = self._transverse_model.build_mesh(kpar, kperp=self.kperp)
         self.kmode = k_mesh
         self.mumode = mu_mesh
         return self.kmode, self.mumode
@@ -908,18 +1008,36 @@ class LineOfSightPowerSpectrum(ModelPowerSpectrum):
         if kpar_arr.size == 0:
             raise ValueError("kpar must be non-empty")
 
-        k_mesh, mu_mesh = self.build_model_mesh(kpar_arr)
+        tm = self._transverse_model
+        edges = self.kperp_edges
+        kperp = 0.5 * (edges[:-1] + edges[1:])
+        dk_perp = np.diff(edges)
+        k_mesh, mu_mesh = tm.build_mesh(kpar_arr, kperp=kperp)
+        same_mesh = (
+            self._kmode is not None
+            and self._mumode is not None
+            and self._kmode.shape == k_mesh.shape
+            and self._mumode.shape == mu_mesh.shape
+            and np.array_equal(self._kmode, k_mesh)
+            and np.array_equal(self._mumode, mu_mesh)
+        )
+        if not same_mesh:
+            self.kmode = k_mesh
+            self.mumode = mu_mesh
         if self.power_kmu_func is not None:
             power = np.asarray(self.power_kmu_func(k_mesh, mu_mesh), dtype=float)
+            if power.shape != k_mesh.shape:
+                raise ValueError(
+                    f"power_kmu_func / power_kmu returned shape {power.shape}, "
+                    f"expected {k_mesh.shape}"
+                )
         else:
-            power = self.power_kmu(which=which, include_mean_amp=True)
-        if power.shape != k_mesh.shape:
-            raise ValueError(
-                f"power_kmu returned shape {power.shape}, expected {k_mesh.shape}"
+            power = np.asarray(
+                self.power_kmu(which=which, include_mean_amp=True), dtype=float
             )
-
-        weight = (self.kperp * self.dk_perp / (2.0 * np.pi))[:, None]
-        p1d = np.sum(weight * power * self.transverse_window()[:, None], axis=0)
+        w_perp = self.transverse_window()
+        measure = (kperp * dk_perp / (2.0 * np.pi))[:, None]
+        p1d = np.sum(measure * power * w_perp[:, None], axis=0)
 
         radial = self._radial_window()
         if radial is not None:

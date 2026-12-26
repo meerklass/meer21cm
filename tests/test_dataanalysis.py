@@ -305,7 +305,9 @@ def test_trim_map_to_range_counts_nomask(test_pickle, tmp_path):
         np.median(spec.ra_map[sampled]),
     )
     spec.dec_range = (spec.dec_map[sampled].min(), spec.dec_map[sampled].max())
-    sel = np.asarray(spec.skymap.trim_selector(spec.ra_range, spec.dec_range), dtype=bool)
+    sel = np.asarray(
+        spec.skymap.trim_selector(spec.ra_range, spec.dec_range), dtype=bool
+    )
     # the trim must cut pixels that carry counts_nomask, and keep some
     assert np.any(before[~sel] > 0)
     assert np.any(before[sel] > 0)
@@ -441,6 +443,8 @@ def test_get_beam_image_returns_cached_duplicate_call():
     assert sp._beam_image is not None
     b_cached = sp.get_beam_image(cache=True)
     assert b_cached is sp._beam_image
+    b_full_sel = sp.get_beam_image(cache=True, ch_sel=np.arange(sp.nu.size))
+    assert b_full_sel is sp._beam_image
 
 
 def test_convolve_data_wcs():
@@ -561,10 +565,18 @@ def test_trim_gal():
         ra_range=[-1, 1],
         dec_range=[-1, 1],
     )
-    sp._ra_gal = np.array([0, 0, 2])
-    sp._dec_gal = np.array([0, -2, 0])
-    sp._z_gal = np.array([0.42, 0.42, 0.42])
+    sp.ra_gal = [0, 0, 2]
+    sp.dec_gal = [0, -2, 0]
+    sp.z_gal = [0.42, 0.42, 0.42]
+    assert isinstance(sp.dec_gal, np.ndarray) and sp.dec_gal.dtype == float
+    assert isinstance(sp.z_gal, np.ndarray) and sp.z_gal.dtype == float
     assert np.allclose(sp.trim_gal_to_range(), [1, 0, 0])
+    # Updating galaxy coordinates/redshifts invalidates gal_cat-tagged caches
+    sp.weights_gal = [1.0, 2.0]
+    assert sp.weights_gal.dtype == float
+    sp.dec_gal = None
+    sp.z_gal = None
+    assert sp.dec_gal is None and sp.z_gal is None
 
 
 def test_get_jackknife_patches():
