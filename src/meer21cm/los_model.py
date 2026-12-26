@@ -25,7 +25,7 @@ This module provides:
   :func:`discrete_beam_window`) and channel comoving geometry helpers
   (:func:`channel_comoving_distances`, :func:`channel_comoving_widths`,
   :func:`chi_nodes_and_weights`).
-- :class:`OneDimPowerModel`, a lightweight composition helper bound to any
+- :class:`TransverseProjectionModel`, a lightweight composition helper bound to any
   :class:`meer21cm.model.ModelPowerSpectrum`-like object (including
   :class:`~meer21cm.power.PowerSpectrum`,
   :class:`~meer21cm.mock.MockSimulation`,
@@ -45,7 +45,7 @@ from .power_ops import gaussian_beam_attenuation, step_window_attenuation
 from .util import center_to_edges, freq_to_redshift
 
 __all__ = [
-    "OneDimPowerModel",
+    "TransverseProjectionModel",
     "azimuthal_pixel_window",
     "beam_window",
     "channel_comoving_distances",
@@ -403,9 +403,9 @@ def chi_nodes_and_weights(
     return nodes, w_nodes
 
 
-class OneDimPowerModel:
+class TransverseProjectionModel:
     r"""
-    Standalone 1D transverse-projection forward model bound to a survey/model object.
+    Standalone transverse (:math:`k_\perp`) projection model bound to a survey/model object.
 
     Wraps any :class:`meer21cm.model.ModelPowerSpectrum`-like object (such as
     :class:`~meer21cm.power.PowerSpectrum`,
@@ -575,6 +575,105 @@ class OneDimPowerModel:
         order = np.argsort(chi_all)
         return chi_all[order], np.abs(sigma_arr[order])
 
+    def pixel_window_nodes(
+        self,
+        di: int = 0,
+        dj: int = 0,
+        *,
+        chi_grid: ArrayLike | None = None,
+        node_weights: ArrayLike | None = None,
+        n_chi: int | None = None,
+        n_phi: int = 64,
+        include_pixel_window: bool | None = None,
+        pixel_power: float | None = None,
+        kperp: ArrayLike | None = None,
+    ) -> tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]]:
+        r"""
+        Evaluate the per-node square-pixel + angular-lag window without the dish beam.
+
+        Separating the pixel window from the Gaussian dish beam allows callers to
+        cache the azimuthal ``sinc`` quadrature across beam-width and cosmological
+        parameter variations.
+
+        Returns
+        -------
+        nodes : NDArray[np.floating]
+            Comoving distance nodes, shape ``(n_chi,)``.
+        weights : NDArray[np.floating]
+            Normalised node weights summing to 1, shape ``(n_chi,)``.
+        w_pix_nodes : NDArray[np.floating]
+            Per-node azimuthal pixel window, shape ``(n_chi, len(kperp))``.
+        """
+        use_pix = (
+            self.include_pixel_window
+            if include_pixel_window is None
+            else bool(include_pixel_window)
+        )
+        pix_pow = self.pixel_power if pixel_power is None else float(pixel_power)
+        eff_pix_pow = pix_pow if use_pix else 0.0
+        kperp_arr = (
+            self.kperp
+            if kperp is None
+            else np.atleast_1d(np.asarray(kperp, dtype=float))
+        )
+        nodes, weights = self.chi_nodes(
+            chi_grid=chi_grid, weights=node_weights, n_chi=n_chi
+        )
+        theta_pix = np.deg2rad(float(self.spec.pix_resol))
+        w_pix_nodes = np.empty((nodes.size, kperp_arr.size), dtype=float)
+        if not use_pix and int(di) == 0 and int(dj) == 0:
+            w_pix_nodes.fill(1.0)
+        else:
+            for c_i, node in enumerate(nodes):
+                dperp = theta_pix * float(node)
+                w_pix_nodes[c_i] = azimuthal_pixel_window(
+                    kperp_arr,
+                    dperp,
+                    di=di,
+                    dj=dj,
+                    n_phi=n_phi,
+                    pixel_power=eff_pix_pow,
+                )
+        return nodes, weights, w_pix_nodes
+
+    def beam_window_nodes(
+        self,
+        nodes: ArrayLike,
+        *,
+        include_beam_window: bool | None = None,
+        beam_power: float | None = None,
+        beam_scale: float = 1.0,
+        kperp: ArrayLike | None = None,
+    ) -> NDArray[np.floating]:
+        r"""
+        Evaluate the continuous Gaussian dish-beam window at comoving distance ``nodes``.
+
+        Returns
+        -------
+        beam_nodes : NDArray[np.floating]
+            Per-node Gaussian beam attenuation, shape ``(len(nodes), len(kperp))``.
+        """
+        use_beam = (
+            self.include_beam_window
+            if include_beam_window is None
+            else bool(include_beam_window)
+        )
+        b_pow = self.beam_power if beam_power is None else float(beam_power)
+        if b_pow < 0.0:
+            raise ValueError(f"beam_power must be non-negative, got {b_pow!r}")
+        nodes_arr = np.atleast_1d(np.asarray(nodes, dtype=float)).ravel()
+        kperp_arr = (
+            self.kperp
+            if kperp is None
+            else np.atleast_1d(np.asarray(kperp, dtype=float))
+        )
+        beam_info = self._sorted_beam_mpc() if (use_beam and b_pow > 0.0) else None
+        if beam_info is None:
+            return np.ones((nodes_arr.size, kperp_arr.size), dtype=float)
+        chi_for_beam, sigma_b = beam_info
+        sb_nodes = np.interp(nodes_arr, chi_for_beam, sigma_b) * float(beam_scale)
+        return np.exp(-0.5 * b_pow * (sb_nodes[:, None] * kperp_arr[None, :]) ** 2)
+
     def transverse_window(
         self,
         di: int = 0,
@@ -646,20 +745,18 @@ class OneDimPowerModel:
             if kperp is None
             else np.atleast_1d(np.asarray(kperp, dtype=float))
         )
-        nodes, weights = self.chi_nodes(
-            chi_grid=chi_grid, weights=node_weights, n_chi=n_chi
-        )
-        theta_pix = np.deg2rad(float(self.spec.pix_resol))
-
         beam_info = self._sorted_beam_mpc() if (use_beam and b_pow > 0.0) else None
-
-        acc = np.zeros_like(kperp_arr, dtype=float)
-        for node, wt in zip(nodes, weights):
-            dperp = theta_pix * float(node)
-            if beam_info is not None and b_mode == "discrete":
-                chi_for_beam, sigma_b = beam_info
+        if beam_info is not None and b_mode == "discrete":
+            nodes, weights = self.chi_nodes(
+                chi_grid=chi_grid, weights=node_weights, n_chi=n_chi
+            )
+            theta_pix = np.deg2rad(float(self.spec.pix_resol))
+            chi_for_beam, sigma_b = beam_info
+            acc = np.zeros_like(kperp_arr, dtype=float)
+            for node, wt in zip(nodes, weights):
+                dperp = theta_pix * float(node)
                 sb = float(np.interp(node, chi_for_beam, sigma_b))
-                w_node = discrete_beam_window(
+                acc += wt * discrete_beam_window(
                     kperp_arr,
                     dperp,
                     sb,
@@ -669,24 +766,26 @@ class OneDimPowerModel:
                     pixel_power=eff_pix_pow,
                     beam_power=b_pow,
                 )
-            else:
-                if use_pix or int(di) != 0 or int(dj) != 0:
-                    w_node = azimuthal_pixel_window(
-                        kperp_arr,
-                        dperp,
-                        di=di,
-                        dj=dj,
-                        n_phi=n_phi,
-                        pixel_power=eff_pix_pow,
-                    )
-                else:
-                    w_node = np.ones_like(kperp_arr, dtype=float)
-                if beam_info is not None:
-                    chi_for_beam, sigma_b = beam_info
-                    sb = float(np.interp(node, chi_for_beam, sigma_b))
-                    w_node = w_node * beam_window(kperp_arr, sb, power=b_pow)
-            acc += wt * w_node
-        return acc
+            return acc
+
+        nodes, weights, w_pix_nodes = self.pixel_window_nodes(
+            di=di,
+            dj=dj,
+            chi_grid=chi_grid,
+            node_weights=node_weights,
+            n_chi=n_chi,
+            n_phi=n_phi,
+            include_pixel_window=use_pix,
+            pixel_power=pix_pow,
+            kperp=kperp_arr,
+        )
+        beam_nodes = self.beam_window_nodes(
+            nodes,
+            include_beam_window=use_beam,
+            beam_power=b_pow,
+            kperp=kperp_arr,
+        )
+        return np.einsum("c,ck,ck->k", weights, w_pix_nodes, beam_nodes)
 
     def build_mesh(
         self,
@@ -708,6 +807,129 @@ class OneDimPowerModel:
             k_mesh, 1e-12
         )
         return k_mesh, mu_mesh
+
+    def eval_power_kmu_from_matter(
+        self,
+        kpar: ArrayLike,
+        pk_mm_r: ArrayLike,
+        *,
+        which: str = "cross",
+        include_mean_amp: bool = True,
+        cross_shot_noise: float | Callable[[NDArray], ArrayLike] = 0.0,
+        kperp: ArrayLike | None = None,
+        k_mesh: NDArray[np.floating] | None = None,
+        mu_mesh: NDArray[np.floating] | None = None,
+    ) -> NDArray[np.floating]:
+        """
+        Evaluate 3D ``P(k, mu)`` from a precomputed real-space matter spectrum ``pk_mm_r``.
+
+        Matches :meth:`eval_power_kmu` to machine precision without mutating
+        ``spec._kmode`` or re-interpolating ``spec.matter_power_spectrum_fnc``,
+        allowing callers to cache ``pk_mm_r`` across bias, RSD, FoG, and
+        :math:`\\Omega_{\\rm HI}` variations.
+        """
+        kpar_arr = np.atleast_1d(np.asarray(kpar, dtype=float)).ravel()
+        if k_mesh is None or mu_mesh is None:
+            k_mesh, mu_mesh = self.build_mesh(kpar_arr, kperp=kperp)
+        if self.power_kmu_func is not None:
+            power = np.asarray(self.power_kmu_func(k_mesh, mu_mesh), dtype=float)
+            if power.shape != k_mesh.shape:
+                raise ValueError(
+                    f"power_kmu_func / power_kmu returned shape {power.shape}, "
+                    f"expected {k_mesh.shape}"
+                )
+        else:
+            pk_mm = np.asarray(pk_mm_r, dtype=float)
+            if pk_mm.shape != k_mesh.shape:
+                raise ValueError(
+                    f"pk_mm_r shape {pk_mm.shape} does not match mesh shape {k_mesh.shape}"
+                )
+            which_s = str(which).lower()
+            spec = self.spec
+            if which_s not in ("auto_1", "auto_2", "cross"):
+                raise ValueError("which must be 'auto_1', 'auto_2', or 'cross'")
+            b1 = spec.tracer_bias_1
+            b2 = spec.tracer_bias_2
+            if which_s in ("auto_2", "cross") and b2 is None:
+                raise ValueError(
+                    "tracer_bias_2 is not set, so the theoretical power spectrum for "
+                    "tracer_2 (and any cross-correlation involving tracer_2) cannot be "
+                    "computed."
+                )
+            kaiser = bool(spec.kaiser_rsd)
+            if kaiser:
+                f_g = float(spec.f_growth_true)
+                mu2 = mu_mesh * mu_mesh
+                if which_s == "auto_1":
+                    fog1 = spec.fog_term(
+                        spec.deltav_to_deltar(spec.sigma_v_1),
+                        kmode=k_mesh,
+                        mumode=mu_mesh,
+                    )
+                    z1 = spec.fog_gaussian(
+                        spec.deltaz_to_deltar(spec.sigma_z_1),
+                        kmode=k_mesh,
+                        mumode=mu_mesh,
+                    )
+                    power = pk_mm * (b1 + f_g * mu2) ** 2 * (fog1 * z1) ** 2
+                elif which_s == "auto_2":
+                    fog2 = spec.fog_term(
+                        spec.deltav_to_deltar(spec.sigma_v_2),
+                        kmode=k_mesh,
+                        mumode=mu_mesh,
+                    )
+                    z2 = spec.fog_gaussian(
+                        spec.deltaz_to_deltar(spec.sigma_z_2),
+                        kmode=k_mesh,
+                        mumode=mu_mesh,
+                    )
+                    power = pk_mm * (b2 + f_g * mu2) ** 2 * (fog2 * z2) ** 2
+                else:
+                    r_c = float(spec.cross_coeff)
+                    fog1 = spec.fog_term(
+                        spec.deltav_to_deltar(spec.sigma_v_1),
+                        kmode=k_mesh,
+                        mumode=mu_mesh,
+                    )
+                    fog2 = spec.fog_term(
+                        spec.deltav_to_deltar(spec.sigma_v_2),
+                        kmode=k_mesh,
+                        mumode=mu_mesh,
+                    )
+                    z1 = spec.fog_gaussian(
+                        spec.deltaz_to_deltar(spec.sigma_z_1),
+                        kmode=k_mesh,
+                        mumode=mu_mesh,
+                    )
+                    z2 = spec.fog_gaussian(
+                        spec.deltaz_to_deltar(spec.sigma_z_2),
+                        kmode=k_mesh,
+                        mumode=mu_mesh,
+                    )
+                    kaiser_fac = (
+                        b1 * b2 * r_c + f_g * (b1 + b2) * mu2 + (f_g * mu2) ** 2
+                    )
+                    power = pk_mm * kaiser_fac * fog1 * fog2 * z1 * z2
+            else:
+                if which_s == "auto_1":
+                    power = (b1 * b1) * pk_mm
+                elif which_s == "auto_2":
+                    power = (b2 * b2) * pk_mm
+                else:
+                    power = (b1 * b2 * float(spec.cross_coeff)) * pk_mm
+            if include_mean_amp:
+                if which_s == "auto_1":
+                    power = power * (spec.mean_amp_value(1) ** 2)
+                elif which_s == "auto_2":
+                    power = power * (spec.mean_amp_value(2) ** 2)
+                else:
+                    power = power * (spec.mean_amp_value(1) * spec.mean_amp_value(2))
+
+        if callable(cross_shot_noise):
+            power = power + np.asarray(cross_shot_noise(kpar_arr), dtype=float)[None, :]
+        elif float(cross_shot_noise) != 0.0:
+            power = power + float(cross_shot_noise)
+        return power
 
     def eval_power_kmu(
         self,

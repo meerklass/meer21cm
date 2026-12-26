@@ -32,6 +32,13 @@ Data Analysis Recipes
     cookbook/check_noiselike
     cookbook/jackknife
 
+Line-of-Sight & Stacking Recipes
+--------------------------------
+.. toctree::
+    :maxdepth: 1
+
+    cookbook/los_and_stacking
+
 Mock Recipes
 ------------
 .. toctree::

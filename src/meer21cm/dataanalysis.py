@@ -376,6 +376,16 @@ class Specification:
         self.auto_set_radecnu_bounds = auto_set_radecnu_bounds
         self.b_ell_l_max = b_ell_l_max
 
+    @property
+    def skymap(self):
+        """Sky geometry backend (:class:`WcsSkyMap` or :class:`HealpixSkyMap`)."""
+        return self._skymap
+
+    @skymap.setter
+    def skymap(self, value):
+        self._skymap = value
+        self._clean_tagged_cache("skymap")
+
     def _set_wcs_skymap(self, wproj, num_pix_x, num_pix_y):
         """Reset the WCS skymap backend while preserving WCS-only behavior."""
         self.skymap = WcsSkyMap(
@@ -444,6 +454,12 @@ class Specification:
         for att in attr:
             if att in self.__dict__.keys():
                 setattr(self, att, None)
+
+    def _clean_tagged_cache(self, tag):
+        """Clear all cached properties registered under ``tag``, if any exist."""
+        dep_name = f"{tag}_dep_attr"
+        if hasattr(self, dep_name):
+            self.clean_cache(getattr(self, dep_name))
 
     @property
     def precision(self):
@@ -680,6 +696,7 @@ class Specification:
     @data.setter
     def data(self, value):
         self._data = np.asarray(value, dtype=self.real_dtype)
+        self._clean_tagged_cache("data_cube")
 
     @property
     def counts(self):
@@ -702,6 +719,7 @@ class Specification:
     @map_has_sampling.setter
     def map_has_sampling(self, value):
         self._map_has_sampling = np.asarray(value, dtype=bool)
+        self._clean_tagged_cache("map_weights")
 
     W_HI = map_has_sampling
 
@@ -733,6 +751,7 @@ class Specification:
         # leave it stale and a later read uses the pre-mask counts.
         if getattr(self, "_counts_in_box", None) is not None:
             self._counts_in_box = None
+        self._clean_tagged_cache("map_weights")
 
     w_HI = weights_map_pixel
 
@@ -743,6 +762,11 @@ class Specification:
         """
         return self._ra_gal
 
+    @ra_gal.setter
+    def ra_gal(self, value):
+        self._ra_gal = None if value is None else np.asarray(value, dtype=float)
+        self._clean_tagged_cache("gal_cat")
+
     @property
     def dec_gal(self):
         """
@@ -750,12 +774,22 @@ class Specification:
         """
         return self._dec_gal
 
+    @dec_gal.setter
+    def dec_gal(self, value):
+        self._dec_gal = None if value is None else np.asarray(value, dtype=float)
+        self._clean_tagged_cache("gal_cat")
+
     @property
     def z_gal(self):
         """
         The redshifts of each galaxy in the catalogue for cross-correlation.
         """
         return self._z_gal
+
+    @z_gal.setter
+    def z_gal(self, value):
+        self._z_gal = None if value is None else np.asarray(value, dtype=float)
+        self._clean_tagged_cache("gal_cat")
 
     @property
     def weights_gal(self):
@@ -770,8 +804,9 @@ class Specification:
     def weights_gal(self, value):
         if value is None:
             self._weights_gal = None
-            return
-        self._weights_gal = np.asarray(value, dtype=float)
+        else:
+            self._weights_gal = np.asarray(value, dtype=float)
+        self._clean_tagged_cache("gal_cat")
 
     @property
     def ra_rand(self):
@@ -781,6 +816,7 @@ class Specification:
     @ra_rand.setter
     def ra_rand(self, value):
         self._ra_rand = None if value is None else np.asarray(value, dtype=float)
+        self._clean_tagged_cache("rand_cat")
 
     @property
     def dec_rand(self):
@@ -790,6 +826,7 @@ class Specification:
     @dec_rand.setter
     def dec_rand(self, value):
         self._dec_rand = None if value is None else np.asarray(value, dtype=float)
+        self._clean_tagged_cache("rand_cat")
 
     @property
     def z_rand(self):
@@ -799,6 +836,7 @@ class Specification:
     @z_rand.setter
     def z_rand(self, value):
         self._z_rand = None if value is None else np.asarray(value, dtype=float)
+        self._clean_tagged_cache("rand_cat")
 
     @property
     def weights_rand(self):
@@ -812,6 +850,7 @@ class Specification:
     @weights_rand.setter
     def weights_rand(self, value):
         self._weights_rand = None if value is None else np.asarray(value, dtype=float)
+        self._clean_tagged_cache("rand_cat")
 
     @property
     def freq_gal(self):
@@ -872,6 +911,7 @@ class Specification:
         else:
             self._weights_gal = np.asarray(hdu[1].data[weight_col], dtype=float)
         hdu.close()
+        self._clean_tagged_cache("gal_cat")
         if trim:
             self.trim_gal_to_range()
 
@@ -1057,6 +1097,8 @@ class Specification:
             self._z_rand = np.asarray(self.z_rand)[rand_sel]
             if self.weights_rand is not None:
                 self._weights_rand = np.asarray(self.weights_rand)[rand_sel]
+            self._clean_tagged_cache("rand_cat")
+        self._clean_tagged_cache("gal_cat")
         return gal_sel
 
     def _objects_in_survey(self, ra, dec, z):

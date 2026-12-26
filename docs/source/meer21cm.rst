@@ -81,6 +81,14 @@ meer21cm.los module
    :undoc-members:
    :show-inheritance:
 
+meer21cm.los\_model module
+--------------------------
+
+.. automodule:: meer21cm.los_model
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 meer21cm.mock module
 --------------------
 

@@ -43,11 +43,22 @@ dev
   matrices :math:`\mathbb{M}` or empirical ``radial_transfer`` functions
   :math:`T_{\rm clean}(k_\parallel)`
 * unify shared 1D transverse-projection modelling in ``meer21cm.los_model``
-  (``OneDimPowerModel``, ``azimuthal_pixel_window``, ``beam_window``,
+  (``TransverseProjectionModel``, ``azimuthal_pixel_window``, ``beam_window``,
   ``discrete_beam_window``, ``pixel_window_power``,
   ``channel_comoving_distances``, ``channel_comoving_widths``, and
   ``chi_nodes_and_weights``) shared via composition by both
-  ``LineOfSightPowerSpectrum`` and ``Stacking``
+  ``LineOfSightPowerSpectrum`` and ``Stacking``, with separable
+  ``pixel_window_nodes`` / ``beam_window_nodes`` and
+  ``eval_power_kmu_from_matter`` helpers
+* store default ``radial_transfer``, ``clean_matrix``, ``aperture``,
+  ``aperture_radius``, and ``aperture_weights`` directly on ``Stacking``
+  (matching ``LineOfSightPowerSpectrum.radial_transfer``, with per-call
+  overrides still supported), wire native ``@tagging`` cache invalidation into
+  ``Stacking`` and ``LineOfSightPowerSpectrum`` (pair weights, pixel windows,
+  real-space matter power, and sparse symmetric-key 1D lag operators via
+  ``build_sym_lag_operators``), add the pickle-safe vectorized
+  ``CompiledStackingModel`` (``Stacking.compile_1d_model``) for fast MCMC /
+  ``nautilus`` inference, and add the ``los_and_stacking`` cookbook notebook
 * add ``subtract_cleaned_data`` to ``TransferFunction`` (default ``True``): subtract the
   cleaned data map from each cleaned data + mock map, reducing the mock-to-mock scatter
   without changing the mean transfer function; ``run_tf_calculation_cross`` and

@@ -1764,7 +1764,7 @@ def test_quadratic_model_uses_global_zero_lag_q0():
             assert den_cube[mid + 2, mid + 2, c0] < 0.5 * q0_global
 
 
-def test_stacking_model_with_radial_transfer():
+def test_stacking_model_radial_transfer_from_stacking():
     """Verify Stacking.model_1d_stack / model_3d_stack with radial_transfer."""
     from meer21cm.transfer import RadialTransferFunction
 
@@ -1958,3 +1958,530 @@ def test_stacking_model_with_radial_transfer():
         worker.model_1d_stack(radial_transfer=lambda k: np.ones(2))
     with pytest.raises(ValueError, match="non-finite"):
         worker.model_1d_stack(radial_transfer=lambda k: np.full_like(k, np.nan))
+
+
+def _make_cached_stack_worker(**overrides):
+    """Build a compact realistic Stacking worker for caching and compiled-model tests."""
+    n_pix = 5
+    n_ch = 16
+    wcs = create_wcs(145.0, -1.7, [n_pix, n_pix], 0.5)
+    nu = 850e6 + np.arange(n_ch) * 0.4e6
+    rng = np.random.default_rng(123)
+    w_map = np.ones((n_pix, n_pix, n_ch), dtype=float)
+    w_map[0, :, :] = 0.5
+    w_map[:, -1, :] = 0.75
+    gx = rng.integers(1, n_pix - 1, size=12)
+    gy = rng.integers(1, n_pix - 1, size=12)
+    gz = rng.integers(0, n_ch, size=12)
+    sky_g = wcs.pixel_to_world(gx, gy)
+    rx = rng.integers(0, n_pix, size=40)
+    ry = rng.integers(0, n_pix, size=40)
+    rz = rng.integers(0, n_ch, size=40)
+    sky_r = wcs.pixel_to_world(rx, ry)
+
+    params = dict(
+        data=np.zeros((n_pix, n_pix, n_ch)),
+        weights_map_pixel=w_map,
+        nu=nu,
+        wproj=wcs,
+        num_pix_x=n_pix,
+        num_pix_y=n_pix,
+        ra_gal=sky_g.ra.deg,
+        dec_gal=sky_g.dec.deg,
+        z_gal=freq_to_redshift(nu[gz]),
+        ra_rand=sky_r.ra.deg,
+        dec_rand=sky_r.dec.deg,
+        z_rand=freq_to_redshift(nu[rz]),
+        tracer_bias_1=1.3,
+        tracer_bias_2=2.1,
+        sigma_v_1=220.0,
+        sigma_v_2=140.0,
+        sigma_z_1=0.001,
+        sigma_z_2=0.002,
+        cross_coeff=0.95,
+        mean_amp_1="average_hi_temp",
+        mean_amp_2=1.0,
+        omega_hi=0.0007,
+        kaiser_rsd=True,
+        sigma_beam_ch=np.linspace(0.55, 0.75, n_ch),
+        stack_estimator="correlation",
+        stack_weighting="conventional",
+        symmetrize=False,
+        stack_angular_num_nearby_pix=2,
+        dchi_mpc=4.0,
+        n_kperp=48,
+        n_chi=3,
+        filter_map_los=False,
+        auto_set_radecnu_bounds=False,
+        init_box_from_map_data=False,
+    )
+    params.update(overrides)
+    return Stacking(**params)
+
+
+def test_stacking_unified_attributes_and_overrides():
+    """Stacking stores default radial_transfer/clean_matrix/aperture and allows overrides."""
+    from meer21cm.transfer import RadialTransferFunction
+
+    base = _make_cached_stack_worker()
+    rtf = RadialTransferFunction.from_stacking(base)
+    rtf.set_cleaning_transfer([0.05, 0.15, 0.3], [0.3, 0.8, 0.95], zero_dc=True)
+    n_ch = base.nu.size
+    m_mean = np.eye(n_ch) - np.ones((n_ch, n_ch)) / n_ch
+
+    # Construct with unified defaults and verify project_1d / model_1d_stack / model_3d_stack
+    st = _make_cached_stack_worker(
+        aperture="gaussian", aperture_radius=1.1, radial_transfer=rtf
+    )
+    m3_default = st.model_3d_stack(n_kpar_eval=48)
+    m1_default = st.model_1d_stack(n_kpar_eval=48)
+    assert np.allclose(m1_default, st.project_1d(m3_default), rtol=1e-13, atol=1e-15)
+    assert np.allclose(
+        m1_default,
+        base.model_1d_stack(
+            aperture="gaussian", radius=1.1, radial_transfer=rtf, n_kpar_eval=48
+        ),
+        rtol=1e-13,
+        atol=1e-15,
+    )
+
+    # Per-call overrides do not mutate stored defaults
+    m1_bare = st.model_1d_stack(radial_transfer=None, n_kpar_eval=48)
+    assert np.allclose(
+        m1_bare,
+        base.model_1d_stack(aperture="gaussian", radius=1.1, n_kpar_eval=48),
+        rtol=1e-13,
+        atol=1e-15,
+    )
+    m1_cm = st.model_1d_stack(aperture="central", clean_matrix=m_mean, n_kpar_eval=48)
+    assert np.allclose(
+        m1_cm,
+        base.model_1d_stack(aperture="central", clean_matrix=m_mean, n_kpar_eval=48),
+        rtol=1e-13,
+        atol=1e-15,
+    )
+    assert st.radial_transfer is rtf and st.aperture == "gaussian"
+
+    # Custom aperture_weights stored on instance
+    custom_w = np.zeros((5, 5), dtype=float)
+    custom_w[2, 2] = 0.6
+    custom_w[1, 2] = 0.4
+    st.aperture_weights = custom_w
+    m1_cw = st.model_1d_stack(n_kpar_eval=48)
+    assert np.allclose(m1_cw, st.project_1d(m3_default), rtol=1e-13, atol=1e-15)
+    # Explicit aperture override bypasses stored aperture_weights
+    assert np.allclose(
+        st.model_1d_stack(aperture="central", n_kpar_eval=48),
+        st.project_1d(m3_default, aperture="central"),
+        rtol=1e-13,
+        atol=1e-15,
+    )
+    # All-zero weights_2d with normalize=False returns zeros cleanly
+    z_spec = st.model_1d_stack(
+        weights_2d=np.zeros((5, 5)), normalize=False, n_kpar_eval=48
+    )
+    assert np.all(z_spec == 0.0)
+
+    # from_power_spectrum forwards unified attributes
+    st_ps = Stacking.from_power_spectrum(
+        base, aperture="tophat", aperture_radius=1.5, clean_matrix=m_mean
+    )
+    assert st_ps.aperture == "tophat"
+    assert st_ps.aperture_radius == pytest.approx(1.5)
+    assert np.allclose(st_ps.clean_matrix, m_mean)
+
+    # Mutual exclusion & validation on constructor and setters
+    with pytest.raises(ValueError, match="not both"):
+        _make_cached_stack_worker(radial_transfer=rtf, clean_matrix=m_mean)
+    with pytest.raises(ValueError, match="not both"):
+        st.clean_matrix = m_mean
+    st.radial_transfer = None
+    st.clean_matrix = m_mean
+    with pytest.raises(ValueError, match="not both"):
+        st.radial_transfer = rtf
+    st.clean_matrix = None
+    with pytest.raises(TypeError, match="radial_transfer"):
+        st.radial_transfer = 42
+    with pytest.raises(ValueError, match="square 2D"):
+        st.clean_matrix = np.ones((2, 3))
+    with pytest.raises(ValueError, match="aperture"):
+        st.aperture = "hex"
+    with pytest.raises(ValueError, match="aperture_radius"):
+        st.aperture_radius = -1.0
+    with pytest.raises(ValueError, match="aperture_weights"):
+        st.aperture_weights = np.ones((3, 3))
+    with pytest.raises(ValueError, match="non-negative"):
+        st.stack_angular_num_nearby_pix = -1
+    with pytest.raises(ValueError, match="dchi_mpc"):
+        st.dchi_mpc = 0.0
+    with pytest.raises(ValueError, match="n_chi"):
+        st.n_chi = 0
+    with pytest.raises(ValueError, match="n_kperp"):
+        st.n_kperp = 4
+    with pytest.raises(ValueError, match="pixel_power"):
+        st.pixel_power = -1.0
+    with pytest.raises(ValueError, match="beam_mode"):
+        st.beam_mode = "airy"
+    with pytest.raises(ValueError, match="kperp_edges"):
+        st.kperp_edges = [0.1]
+    st.kperp_edges = np.linspace(0.0, 0.25, 17)
+    assert st.kperp_edges.size == 17
+    st.kperp_edges = None
+    assert st.kperp_edges.size == st.n_kperp + 1
+    st.kperp_max = 0.4
+    assert st.kperp_edges[-1] == pytest.approx(0.4)
+    st.beam_mode = "discrete"
+    assert st.beam_mode == "discrete"
+    st.stack_angular_num_nearby_pix = 1
+    assert st.delta_i.size == 3
+
+
+def test_stacking_tagging_cache_hits_and_invalidation(monkeypatch):
+    """Cached pair weights, pixel windows, matter power, and operators hit on parameter steps and invalidate cleanly."""
+    import meer21cm.los_model as los_model_mod
+    import meer21cm.stack as stack_mod
+    from meer21cm.transfer import RadialTransferFunction
+
+    st = _make_cached_stack_worker(aperture="gaussian", aperture_radius=1.1)
+    rtf = RadialTransferFunction.from_stacking(st)
+    rtf.set_cleaning_transfer([0.05, 0.15, 0.3], [0.3, 0.8, 0.95], zero_dc=True)
+    st.radial_transfer = rtf
+
+    counts = {"paint": 0, "op": 0, "pix": 0, "pm": 0}
+    orig_paint = stack_mod.paint_sky_counts
+    orig_op = stack_mod.build_sym_lag_operators
+    orig_pix = los_model_mod.azimuthal_pixel_window
+    orig_pm = st.matter_power_spectrum_fnc
+
+    def spy_paint(*a, **kw):
+        counts["paint"] += 1
+        return orig_paint(*a, **kw)
+
+    def spy_op(*a, **kw):
+        counts["op"] += 1
+        return orig_op(*a, **kw)
+
+    def spy_pix(*a, **kw):
+        counts["pix"] += 1
+        return orig_pix(*a, **kw)
+
+    def spy_pm(k):
+        counts["pm"] += 1
+        return orig_pm(k)
+
+    monkeypatch.setattr(stack_mod, "paint_sky_counts", spy_paint)
+    monkeypatch.setattr(stack_mod, "build_sym_lag_operators", spy_op)
+    monkeypatch.setattr(los_model_mod, "azimuthal_pixel_window", spy_pix)
+    monkeypatch.setattr(st, "_matter_power_spectrum_fnc", spy_pm)
+
+    s0 = st.model_1d_stack(n_kpar_eval=48)
+    assert counts["paint"] == 1
+    assert counts["op"] == 1
+    assert counts["pm"] == 1
+    pix_after_first = counts["pix"]
+    assert pix_after_first > 0
+
+    # Vary all MCMC-style parameters: ZERO repaints, ZERO operator rebuilds, ZERO pix/Pm recomputes
+    st.omega_hi = 0.0011
+    st.tracer_bias_1 = 1.7
+    st.tracer_bias_2 = 1.9
+    st.cross_coeff = 0.85
+    st.sigma_v_1 = 310.0
+    st.sigma_v_2 = 90.0
+    st.sigma_beam_ch = st.sigma_beam_ch * 1.2
+    s1 = st.model_1d_stack(n_kpar_eval=48)
+    assert counts["paint"] == 1
+    assert counts["op"] == 1
+    assert counts["pix"] == pix_after_first
+    assert counts["pm"] == 1
+    assert not np.allclose(s1, s0)
+
+    fresh = _make_cached_stack_worker(
+        aperture="gaussian",
+        aperture_radius=1.1,
+        radial_transfer=rtf,
+        omega_hi=0.0011,
+        tracer_bias_1=1.7,
+        tracer_bias_2=1.9,
+        cross_coeff=0.85,
+        sigma_v_1=310.0,
+        sigma_v_2=90.0,
+        sigma_beam_ch=st.sigma_beam_ch.copy(),
+    )
+    assert np.allclose(s1, fresh.model_1d_stack(n_kpar_eval=48), rtol=1e-13, atol=1e-15)
+
+    # In-place mutation of RadialTransferFunction must NOT serve stale operator
+    op_before_rtf = counts["op"]
+    rtf.set_cleaning_transfer([0.05, 0.15, 0.3], [0.6, 0.9, 0.99], zero_dc=True)
+    s_rtf_mut = st.model_1d_stack(n_kpar_eval=48)
+    assert counts["op"] == op_before_rtf + 1
+    assert np.allclose(
+        s_rtf_mut, fresh.model_1d_stack(n_kpar_eval=48), rtol=1e-13, atol=1e-15
+    )
+
+    # Tagged invalidations: weights, randoms, geometry, cleaning, aperture, cosmology
+    st.w_HI = np.ones_like(st.w_HI) * 2.0
+    assert st._pair_weight_cubes_cache is None
+    assert st._stack_1d_operator_cache is None
+    st.dchi_mpc = 6.0
+    st.stack_weighting = "quadratic"
+    st.symmetrize = True
+    st.aperture = "tophat"
+    st.aperture_radius = 1.5
+    st.n_chi = 2
+    st.n_kperp = 32
+    st.include_pixel_window = False
+    st.include_beam_window = False
+    st.pixel_power = 1.0
+    st.centre_pixels = False
+    st.ra_rand = st.ra_rand.copy()
+    st.ra_gal = st.ra_gal.copy()
+    st.nu = st.nu + 1e6
+    st.fiducial_cosmology = "WMAP9"
+    s_mut = st.model_1d_stack(n_kpar_eval=48)
+
+    fresh_mut = _make_cached_stack_worker(
+        nu=st.nu.copy(),
+        weights_map_pixel=np.ones_like(st.w_HI) * 2.0,
+        dchi_mpc=6.0,
+        stack_weighting="quadratic",
+        symmetrize=True,
+        aperture="tophat",
+        aperture_radius=1.5,
+        radial_transfer=rtf,
+        n_chi=2,
+        n_kperp=32,
+        include_pixel_window=False,
+        include_beam_window=False,
+        pixel_power=1.0,
+        centre_pixels=False,
+        omega_hi=0.0011,
+        tracer_bias_1=1.7,
+        tracer_bias_2=1.9,
+        cross_coeff=0.85,
+        sigma_v_1=310.0,
+        sigma_v_2=90.0,
+        sigma_beam_ch=st.sigma_beam_ch.copy(),
+        fiducial_cosmology="WMAP9",
+        true_cosmology=st.true_cosmology,
+    )
+    assert np.allclose(
+        s_mut, fresh_mut.model_1d_stack(n_kpar_eval=48), rtol=1e-13, atol=1e-15
+    )
+
+
+@pytest.mark.parametrize(
+    "estimator,weighting,symmetrize,aperture,cleaning,beam_mode",
+    [
+        ("correlation", "conventional", False, "gaussian", "rtf", "continuous"),
+        ("correlation", "quadratic", True, "tophat", "clean_matrix", "continuous"),
+        ("correlation", "conventional", True, "central", None, "discrete"),
+        ("loop", "conventional", False, "gaussian", "clean_matrix", "continuous"),
+        ("loop", "quadratic", True, "tophat", "rtf", "discrete"),
+    ],
+)
+def test_compiled_stacking_model_closure_matrix(
+    estimator, weighting, symmetrize, aperture, cleaning, beam_mode
+):
+    """CompiledStackingModel closes to <1e-12 vs Stacking.model_1d_stack across all modes."""
+    from meer21cm.transfer import RadialTransferFunction
+
+    st = _make_cached_stack_worker(
+        stack_estimator=estimator,
+        stack_weighting=weighting,
+        symmetrize=symmetrize,
+        aperture=aperture,
+        aperture_radius=1.1 if aperture != "central" else None,
+        beam_mode=beam_mode,
+    )
+    n_ch = st.nu.size
+    if cleaning == "rtf":
+        rtf = RadialTransferFunction.from_stacking(st)
+        rtf.set_cleaning_transfer([0.05, 0.15, 0.3], [0.25, 0.8, 0.95], zero_dc=True)
+        st.radial_transfer = rtf
+    elif cleaning == "clean_matrix":
+        # Non-symmetric linear cleaning matrix acting on map leg
+        rng = np.random.default_rng(7)
+        u = rng.normal(size=(n_ch, 2))
+        q, _ = np.linalg.qr(u)
+        st.clean_matrix = (
+            np.eye(n_ch) - q @ q.T + 0.05 * np.triu(np.ones((n_ch, n_ch)), 1)
+        )
+
+    max_lag = 16.0 if estimator == "correlation" else None
+    compiled = st.compile_1d_model(max_lag_mpc=max_lag, n_kpar_eval=48, n_phi=32)
+    rel_err = compiled.verify_against_stacking(st, rtol=1e-11)
+    assert rel_err < 1e-11
+
+    # Batch predictions match scalar predict across varying parameters (incl. beam_scale)
+    om_arr = np.array([5e-4, 7e-4, 1.0e-3])
+    b1_arr = np.array([1.0, 1.3, 1.8])
+    b2_arr = np.array([1.8, 2.1, 2.5])
+    rc_arr = np.array([0.8, 0.95, 1.0])
+    bs_arr = np.array([0.85, 1.0, 1.2])
+    sv1_arr = np.array([120.0, 220.0, 340.0])
+    sv2_arr = np.array([60.0, 140.0, 220.0])
+
+    batch = compiled.predict_batch(
+        omega_hi=om_arr,
+        tracer_bias_1=b1_arr,
+        tracer_bias_2=b2_arr,
+        cross_coeff=rc_arr,
+        beam_scale=bs_arr,
+        sigma_v_1=sv1_arr,
+        sigma_v_2=sv2_arr,
+    )
+    assert batch.shape == (3, compiled.lag_indices.size)
+    for i in range(3):
+        scalar = compiled.predict(
+            omega_hi=om_arr[i],
+            tracer_bias_1=b1_arr[i],
+            tracer_bias_2=b2_arr[i],
+            cross_coeff=rc_arr[i],
+            beam_scale=bs_arr[i],
+            sigma_v_1=sv1_arr[i],
+            sigma_v_2=sv2_arr[i],
+        )
+        assert np.allclose(batch[i], scalar, rtol=1e-13, atol=1e-15)
+
+    # Fixed-beam batch path agrees with scalar predict
+    batch_fixed = compiled.predict_batch(omega_hi=om_arr, tracer_bias_1=b1_arr)
+    for i in range(3):
+        scalar_f = compiled.predict(omega_hi=om_arr[i], tracer_bias_1=b1_arr[i])
+        assert np.allclose(batch_fixed[i], scalar_f, rtol=1e-13, atol=1e-15)
+
+
+def test_compiled_stacking_model_serialization_options_and_errors():
+    """Verify pickle, to_dict/from_dict, auto/non-RSD/shot-noise/no-beam modes, and guardrails."""
+    import pickle
+    from meer21cm import CompiledStackingModel
+
+    # 1. Pickle and dict round-trips + auto_1 / auto_2 / gaussian FoG / shot noise / no-RSD
+    for which, kaiser, fog, inc_amp, m1, sn, no_beam in (
+        ("auto_1", True, "gaussian", True, "average_hi_temp", 2e-5, False),
+        ("auto_2", True, "lorentz", True, "average_hi_temp", 0.0, True),
+        ("cross", False, "lorentz", False, 1.0, lambda k: 1e-5 + 0.0 * k, False),
+        ("cross", True, "lorentz", True, 0.5, 0.0, False),
+    ):
+        st = _make_cached_stack_worker(
+            kaiser_rsd=kaiser,
+            fog_profile=fog,
+            mean_amp_1=m1,
+            sigma_beam_ch=None if no_beam else np.full(16, 0.65),
+            aperture="gaussian",
+            aperture_radius=1.0,
+        )
+        comp = st.compile_1d_model(
+            which=which,
+            include_mean_amp=inc_amp,
+            cross_shot_noise=sn,
+            dchi_gal=None if which == "auto_2" else st.dchi_ch,
+            lag_indices=[4, 5, 6] if which == "auto_1" else None,
+            n_kpar_eval=48,
+            n_phi=32,
+        )
+        assert comp.verify_against_stacking(st, rtol=1e-11) < 1e-11
+
+        # Batch test for both uniform and varied beam + empty + scalar-only batch
+        b_var = comp.predict_batch(
+            omega_hi=np.array([5e-4, 9e-4]),
+            beam_scale=np.array([0.9, 1.15]),
+        )
+        for i, (om, bs) in enumerate(((5e-4, 0.9), (9e-4, 1.15))):
+            assert np.allclose(
+                b_var[i], comp.predict(omega_hi=om, beam_scale=bs), rtol=1e-13
+            )
+        assert comp.predict_batch(omega_hi=np.array([])).shape == (
+            0,
+            comp.lag_indices.size,
+        )
+        assert comp.predict_batch().shape == (1, comp.lag_indices.size)
+
+        # Pickle & dict round-trips
+        unpickled = pickle.loads(pickle.dumps(comp))
+        from_d = CompiledStackingModel.from_dict(comp.to_dict())
+        p_orig = comp.predict(omega_hi=9e-4, tracer_bias_1=1.6, beam_scale=1.1)
+        assert np.allclose(
+            unpickled.predict(omega_hi=9e-4, tracer_bias_1=1.6, beam_scale=1.1),
+            p_orig,
+            rtol=1e-15,
+            atol=0.0,
+        )
+        assert np.allclose(
+            from_d.predict(omega_hi=9e-4, tracer_bias_1=1.6, beam_scale=1.1),
+            p_orig,
+            rtol=1e-15,
+            atol=0.0,
+        )
+
+    # 2. Guardrails & error paths
+    st_err = _make_cached_stack_worker()
+    comp_ok = st_err.compile_1d_model(n_kpar_eval=32, n_phi=16)
+    with pytest.raises(ValueError, match="beam_scale"):
+        comp_ok.predict(beam_scale=-0.5)
+    with pytest.raises(ValueError, match="beam_scale"):
+        comp_ok.predict_batch(beam_scale=np.array([1.0, -0.1]))
+    with pytest.raises(ValueError, match="scalar or 1D"):
+        comp_ok.predict_batch(omega_hi=np.ones((2, 2)))
+    with pytest.raises(ValueError, match="does not match batch size"):
+        comp_ok.predict_batch(
+            omega_hi=np.array([6e-4, 7e-4]), tracer_bias_1=np.array([1.0, 1.2, 1.4])
+        )
+    # Tampered model triggers verify_against_stacking AssertionError and still restores worker
+    orig_om = np.array(st_err.omega_hi, copy=True)
+    comp_ok.m_op_sym = comp_ok.m_op_sym * 2.0
+    with pytest.raises(AssertionError, match="mismatch"):
+        comp_ok.verify_against_stacking(st_err, rtol=1e-11)
+    assert np.array_equal(st_err.omega_hi, orig_om)
+
+    with pytest.raises(ValueError, match="not both"):
+        st_err.compile_1d_model(max_lag_mpc=10.0, lag_indices=[0, 1])
+    with pytest.raises(ValueError, match="which must be"):
+        st_err.compile_1d_model(which="bad")
+    with pytest.raises(ValueError, match="max_lag_mpc"):
+        st_err.compile_1d_model(max_lag_mpc=-1.0)
+    with pytest.raises(ValueError, match="lag_indices"):
+        st_err.compile_1d_model(lag_indices=[-1])
+    with pytest.raises(ValueError, match="nonzero"):
+        st_err.compile_1d_model(weights_2d=np.zeros((5, 5)), normalize=False)
+    with pytest.raises(ValueError, match="cross_shot_noise"):
+        st_err.compile_1d_model(cross_shot_noise=lambda k: np.ones(2))
+    st_err.tracer_bias_2 = None
+    with pytest.raises(ValueError, match="tracer_bias_2"):
+        st_err.compile_1d_model(which="cross")
+    st_err.power_kmu_func = lambda k, mu: np.ones_like(k)
+    with pytest.raises(ValueError, match="power_kmu_func"):
+        st_err.compile_1d_model(which="auto_1")
+
+    # Direct build_sym_lag_operators edge cases (bad weighting, bad clean_matrix, zero q0)
+    from meer21cm.stack import build_sym_lag_operators
+
+    chi_t = np.linspace(1000.0, 1020.0, 4)
+    dchi_t = np.full(4, 5.0)
+    kp_e = np.linspace(0.0, 0.5, 8)
+    kp_q = np.linspace(0.0, 0.5, 16)
+    with pytest.raises(ValueError, match="weighting"):
+        build_sym_lag_operators(
+            chi_t, dchi_t, dchi_t, kp_e, kp_q, [[(1.0, np.eye(4))]], weighting="bad"
+        )
+    with pytest.raises(ValueError, match="clean_matrix"):
+        build_sym_lag_operators(
+            chi_t,
+            dchi_t,
+            dchi_t,
+            kp_e,
+            kp_q,
+            [[(1.0, np.eye(4))]],
+            clean_matrix=np.eye(2),
+        )
+    op_zero_q0 = build_sym_lag_operators(
+        chi_t,
+        dchi_t,
+        dchi_t,
+        kp_e,
+        kp_q,
+        [[(1.0, np.zeros((4, 4)))]],
+        weighting="quadratic",
+        q0_global=None,
+    )
+    assert np.all(op_zero_q0 == 0.0)
