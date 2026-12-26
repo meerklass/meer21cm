@@ -715,12 +715,14 @@ class CompiledPowerSpectrumModel:
 
         # Helper to fetch combined real-space weights per tracer matching model.py
         def _tracer_weights(idx: int):
+            if (
+                getattr(ps, f"weights_grid_{idx}", None) is None
+                and getattr(ps, f"weights_field_{idx}", None) is None
+            ):
+                return None
             wg = ps.get_weights_none_to_one(f"weights_grid_{idx}")
             wf = ps.get_weights_none_to_one(f"weights_field_{idx}")
-            tot = wf * wg
-            if np.ndim(tot) == 0:
-                return None
-            return np.asarray(tot, dtype=float)
+            return np.asarray(wf * wg, dtype=float)
 
         w_tot_1 = _tracer_weights(1)
         w_tot_2 = _tracer_weights(2)

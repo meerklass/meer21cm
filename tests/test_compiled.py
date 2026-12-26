@@ -166,6 +166,12 @@ def test_binning_operator_guardrails():
     b_val, b_err = op_nm.apply_batch(np.ones((2, 4, 4, 3)), error=True)
     assert b_val.shape == (2, 3) and b_err.shape == (2, 3)
 
+    # Non-monotonic edges selecting zero modes -> all bins empty (NaN, nmodes=0)
+    op_nm_empty = build_1d_binning_matrix(k_mode, np.array([0.5, 0.4, 0.6]))
+    assert np.all(op_nm_empty.nmodes == 0)
+    assert np.all(np.isnan(op_nm_empty.k_eff))
+    assert np.all(np.isnan(op_nm_empty.apply(np.ones((4, 4, 3)))))
+
     k_perp = np.ones((4, 4)) * 0.1
     k_para = np.ones(3) * 0.1
     with pytest.raises(ValueError, match="at least two"):
@@ -191,6 +197,36 @@ def test_binning_operator_guardrails():
         k_perp, k_para, np.array([0.5, 0.4, 0.6]), np.array([0.5, 0.4, 0.6])
     )
     assert np.all(np.isnan(op_cy_empty.apply(np.ones((4, 4, 3)))))
+
+    # Cylindrical bin with modes present but zero weight -> NaN (d2_val == 0)
+    k_para_mix = np.array([0.0, 0.05, 0.15])
+    w_cy_zero = np.ones((4, 4, 3))
+    w_cy_zero[:, :, 2] = 0.0
+    op_cy_zw = build_cy_binning_matrix(
+        k_perp,
+        k_para_mix,
+        np.array([0.0, 0.2]),
+        np.array([0.0, 0.1, 0.2]),
+        weights=w_cy_zero,
+    )
+    p_zw = op_cy_zw.apply(np.full((4, 4, 3), 5.0))
+    assert np.isclose(p_zw[0, 0], 5.0)
+    assert np.isnan(p_zw[0, 1]) and op_cy_zw.nmodes[0, 1] == 0
+
+    # Odd multipole L_1(mu) on strictly transverse (mu=0) bin vanishes identically
+    mu_cy = np.zeros((4, 4, 3))
+    mu_cy[:, :, 1:] = 0.7
+    op_cy_odd = build_cy_binning_matrix(
+        k_perp,
+        k_para_mix,
+        np.array([0.0, 0.2]),
+        np.array([0.0, 0.02, 0.2]),
+        multipole_factor=mu_cy,
+    )
+    p_odd = op_cy_odd.apply(np.full((4, 4, 3), 7.0))
+    assert op_cy_odd.weight_sum[0, 0] > 0.0
+    assert p_odd[0, 0] == 0.0
+    assert np.isclose(p_odd[0, 1], 4.9)
 
 
 def test_build_cy_binning_matrix_and_power_cache():
@@ -312,9 +348,19 @@ def test_compiled_ps_tier1_multi_obs_multipoles(fog_profile, kaiser_rsd):
         )
         np.testing.assert_allclose(batch[i], s_i, rtol=1e-14, atol=1e-15)
 
-    # Empty batch
+    # Empty batch and all-scalar batch
     empty = compiled.predict_batch(omega_hi=np.array([]))
     assert empty.shape == (0, compiled.n_out_total)
+    scalar_batch = compiled.predict_batch(
+        omega_hi=ps.omega_hi_z_mean * 1.1, tracer_bias_1=1.6
+    )
+    assert scalar_batch.shape == (1, compiled.n_out_total)
+    np.testing.assert_allclose(
+        scalar_batch[0],
+        compiled.predict(omega_hi=ps.omega_hi_z_mean * 1.1, tracer_bias_1=1.6),
+        rtol=1e-14,
+        atol=1e-15,
+    )
 
 
 def test_compiled_ps_tier2_varying_beam_fgrowth_shot_noise_and_cylindrical():
@@ -570,6 +616,36 @@ def test_compiled_ps_tier3_exact_ap_distortion():
         c_norsd.n_out_total,
     )
 
+    # Analytic callable matter power spectrum (no .x/.y table attributes)
+    ps_callable = _make_configured_ps(
+        box_ndim=(7, 7, 7),
+        weights=False,
+        kaiser_rsd=False,
+        sigma_beam_ch=None,
+        mean_amp_1=1.0,
+        mean_amp_2=1.0,
+    )
+    ps_callable._matter_power_spectrum_fnc = lambda k: 1.5e4 * (
+        np.maximum(np.asarray(k, dtype=float), 1e-6) / 0.05
+    ) ** (-1.5)
+    c_call = ps_callable.compile_model(
+        observables=("hi-auto",),
+        vary_ap=True,
+        vary_beam=False,
+    )
+    p_call_fid = c_call.predict()
+    # Scale-invariant power law P(k) ~ k^-1.5 under isotropic AP alpha scales as
+    # alpha^-3 (volume) * (1/alpha)^-1.5 (k_true shift) = alpha^-1.5
+    # (small 5e-5 residual is linear interpolation between geomspace table nodes)
+    alpha_iso = 1.08
+    p_call_ap = c_call.predict(alpha_perp=alpha_iso, alpha_parallel=alpha_iso)
+    fin_c = np.isfinite(p_call_fid)
+    np.testing.assert_allclose(
+        p_call_ap[fin_c], p_call_fid[fin_c] * (alpha_iso**-1.5), rtol=2e-4
+    )
+    # Linear np.interp on a 200-pt geomspace table of k^-1.5 has ~5e-4 node error
+    assert c_call.verify_against_power_spectrum(ps_callable, rtol=1e-3) < 1e-3
+
 
 def test_compiled_ps_transfer_cuts_serialization_and_guardrails():
     ps = _make_configured_ps(box_ndim=(9, 11, 13), weights=False)
@@ -614,6 +690,34 @@ def test_compiled_ps_transfer_cuts_serialization_and_guardrails():
     np.testing.assert_allclose(
         p_tf_dict["cross"][:2], p_no_tf["cross"][:2] * tf_vec[:2], rtol=1e-14
     )
+
+    # Dict transfer with per-bin length tiled across multiple ells
+    c_tf_dict_ell = ps.compile_model(
+        observables=("hi-auto", "cross"),
+        ells=(0, 2),
+        k1dbins=bins_with_empty,
+        include_mean_amp=False,
+        transfer={"cross": tf_vec},
+        vary_beam=False,
+    )
+    c_no_tf_ell = ps.compile_model(
+        observables=("hi-auto", "cross"),
+        ells=(0, 2),
+        k1dbins=bins_with_empty,
+        include_mean_amp=False,
+        vary_beam=False,
+    )
+    p_tde = c_tf_dict_ell.predict(return_dict=True)
+    p_nde = c_no_tf_ell.predict(return_dict=True)
+    for ell in (0, 2):
+        np.testing.assert_allclose(
+            p_tde[("hi-auto", ell)][:2], p_nde[("hi-auto", ell)][:2], rtol=1e-14
+        )
+        np.testing.assert_allclose(
+            p_tde[("cross", ell)][:2],
+            p_nde[("cross", ell)][:2] * tf_vec[:2],
+            rtol=1e-14,
+        )
 
     c_tf_arr = ps.compile_model(
         observables=("hi-auto", "cross"),
@@ -866,6 +970,19 @@ def test_compiled_multipole_varying_ap_shot_noise_and_guardrails():
     assert c_raw.predict(alpha_perp=1.03, alpha_parallel=0.97).shape == (
         3 * k_in_r.size,
     )
+
+    # Fixed-AP isotropic real-space multipoles (kaiser_rsd=False): P_2 = P_4 = 0
+    c_raw_fixed = wmm_raw.compile_model(
+        which="auto_1",
+        k_in=k_in_r,
+        include_mean_amp=False,
+        vary_ap=False,
+    )
+    assert c_raw_fixed.verify_against_multipole_model(wmm_raw) < 1e-12
+    p_iso = c_raw_fixed.predict(return_dict=True)
+    assert np.all(p_iso[0] > 0.0)
+    np.testing.assert_allclose(p_iso[2] / p_iso[0], 0.0, atol=1e-12)
+    np.testing.assert_allclose(p_iso[4] / p_iso[0], 0.0, atol=1e-12)
 
     # Verify auto_1 / auto_2 with vary_ap=True and sigma_z=0, plus mismatch assertion
     for w_tr in ("auto_1", "auto_2"):

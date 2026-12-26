@@ -465,6 +465,39 @@ def test_sampler_compiled_equivalence_and_fallback(tmp_path):
     assert s_mult.model_blob_shape == (2, 6)
     assert np.isclose(s_mult.compute_log_likelihood([1.5, 0.0]), 0.0)
 
+    # Generic custom compiled_model (neither CompiledPowerSpectrumModel nor CompiledMultipoleModel)
+    class _LinearSurrogate:
+        n_out_total = 4
+
+        def __init__(self, template):
+            self.template = np.asarray(template, dtype=float)
+
+        def predict(self, tracer_bias_1=1.0):
+            return tracer_bias_1 * self.template
+
+        def predict_batch(self, tracer_bias_1):
+            return (
+                np.asarray(tracer_bias_1, dtype=float)[:, None] * self.template[None, :]
+            )
+
+    surr = _LinearSurrogate(np.linspace(1.0, 4.0, 4))
+    d_surr = surr.predict(tracer_bias_1=1.5)
+    s_surr = SamplerBase(
+        ps_dict=None,
+        data_vector=d_surr,
+        data_covariance=np.eye(4),
+        params_name=["tracer_bias_1"],
+        params_prior=[("uniform", 0.5, 2.5)],
+        compiled_model=surr,
+    )
+    assert s_surr.model_blob_shape == (4,)
+    assert np.isclose(s_surr.compute_log_likelihood([1.5]), 0.0)
+    np.testing.assert_allclose(
+        s_surr.compute_log_likelihood_batch([[1.5], [2.0]]),
+        np.array([0.0, -0.5 * np.sum((0.5 * surr.template) ** 2)]),
+        rtol=1e-13,
+    )
+
     # Validation guardrails
     with pytest.raises(ValueError, match="Either ps_dict or compiled_model"):
         SamplerBase(None, d_m, np.eye(d_m.size), ["tracer_bias_1"], [("uniform", 0, 2)])
