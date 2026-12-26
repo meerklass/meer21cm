@@ -24,6 +24,8 @@ __all__ = [
     "RadialTransferFunction",
     "Stacking",
     "CompiledStackingModel",
+    "CompiledPowerSpectrumModel",
+    "CompiledMultipoleModel",
 ]
 
 
@@ -43,6 +45,11 @@ _LAZY_ATTRS = {
     "RadialTransferFunction": ("meer21cm.transfer", "RadialTransferFunction"),
     "Stacking": ("meer21cm.stack", "Stacking"),
     "CompiledStackingModel": ("meer21cm.stack", "CompiledStackingModel"),
+    "CompiledPowerSpectrumModel": (
+        "meer21cm.compiled",
+        "CompiledPowerSpectrumModel",
+    ),
+    "CompiledMultipoleModel": ("meer21cm.compiled", "CompiledMultipoleModel"),
 }
 
 

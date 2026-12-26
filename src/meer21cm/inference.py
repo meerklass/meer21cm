@@ -25,7 +25,14 @@ Caution:
 2. ``params_name`` must be in the same order as the ``params_prior``.
 """
 
+import logging
 import numpy as np
+from meer21cm.compiled import (
+    COMPILED_MULTIPOLE_PARAMS,
+    COMPILED_POWER_PARAMS,
+    CompiledMultipoleModel,
+    CompiledPowerSpectrumModel,
+)
 from meer21cm.power import PowerSpectrum
 from meer21cm.transfer import required_attrs
 import emcee
@@ -33,6 +40,8 @@ import os
 import nautilus
 from multiprocessing import Pool
 from scipy.stats import norm
+
+logger = logging.getLogger(__name__)
 
 
 def extract_model_fitting_inputs(
@@ -55,6 +64,7 @@ def extract_model_fitting_inputs(
     attr_dict = {}
     for attr in required_attrs:
         attr_dict[attr] = getattr(ps, attr)
+    attr_dict["cross_coeff"] = ps.cross_coeff
     attr_dict["box_len"] = ps.box_len
     attr_dict["box_ndim"] = ps.box_ndim
     return attr_dict
@@ -99,11 +109,25 @@ class SamplerBase:
         If not provided, the Hartlap correction will not be applied.
     do_percival_correction : bool, default False
         Whether to apply the Percival correction to the data covariance matrix.
+    use_compiled : {'auto', True, False}, default 'auto'
+        Whether to compile a standalone :class:`~meer21cm.compiled.CompiledPowerSpectrumModel`
+        once at initialization instead of rebuilding a :class:`~meer21cm.power.PowerSpectrum`
+        on every likelihood call. ``'auto'`` enables the compiled fast path whenever
+        all parameters in ``params_name`` are supported (``COMPILED_POWER_PARAMS``)
+        and transparently falls back to full :class:`~meer21cm.power.PowerSpectrum`
+        evaluation for cosmology / CAMB parameters. ``True`` requires compilation
+        and raises ``ValueError`` if any parameter is unsupported. ``False`` forces
+        legacy full :class:`~meer21cm.power.PowerSpectrum` evaluation.
+    compiled_model : CompiledPowerSpectrumModel or CompiledMultipoleModel, optional
+        Pre-compiled forward model to use directly. When provided, ``ps_dict``
+        may be ``None``.
+    ells : sequence of int, default (0,)
+        Multipole orders to evaluate for each observable.
     """
 
     def __init__(
         self,
-        ps_dict: dict,
+        ps_dict: dict | None,
         data_vector: np.ndarray,
         data_covariance: np.ndarray,
         params_name: list[str],
@@ -115,21 +139,28 @@ class SamplerBase:
         do_hartlap_correction: bool = False,
         num_mocks: int | None = None,
         do_percival_correction: bool = False,
+        use_compiled: bool | str = "auto",
+        compiled_model=None,
+        ells: tuple[int, ...] = (0,),
     ):
         self.ps_dict = ps_dict
-        self.params_name = params_name
-        self.params_prior = params_prior
+        self.params_name = list(params_name)
+        self.params_prior = list(params_prior)
         self.save = save
         self.save_filename = save_filename
-        self.observables = observables
-        self.data_vector = data_vector
-        self.data_covariance = data_covariance
+        self.observables = list(observables)
+        self.ells = tuple(int(e) for e in ells)
+        self.data_vector = np.asarray(data_vector, dtype=float)
+        self.data_covariance = np.asarray(data_covariance, dtype=float)
         self._inverse_covariance = None
         self.save_model_blobs = save_model_blobs
         self.do_hartlap_correction = do_hartlap_correction
         self.num_mocks = num_mocks
         self.do_percival_correction = do_percival_correction
-        self.validate_input()
+        self.use_compiled = use_compiled
+        self.compiled_model = None
+        self.validate_input(compiled_model=compiled_model)
+        self._setup_compiled_model(compiled_model)
 
     @property
     def do_hartlap_correction(self) -> bool:
@@ -243,7 +274,7 @@ class SamplerBase:
         self._data_covariance = data_covariance
         self._inverse_covariance = None
 
-    def validate_input(self):
+    def validate_input(self, compiled_model=None):
         """
         Validate the input parameters.
         """
@@ -254,10 +285,171 @@ class SamplerBase:
             raise ValueError(
                 "data_covariance must be a square matrix with the same length as data_vector"
             )
-        if not all(obs in ["cross", "hi-auto", "gg-auto"] for obs in self.observables):
-            raise ValueError(
-                "observables must be a list of 'cross', 'hi-auto', or 'gg-auto'"
+        if compiled_model is None and self.ps_dict is None:
+            raise ValueError("Either ps_dict or compiled_model must be provided")
+        if not (
+            isinstance(self.use_compiled, bool)
+            or (
+                isinstance(self.use_compiled, str)
+                and self.use_compiled.lower() == "auto"
             )
+        ):
+            raise ValueError(
+                f"use_compiled must be 'auto', True, or False, got {self.use_compiled!r}"
+            )
+        if not isinstance(compiled_model, CompiledMultipoleModel):
+            valid_obs = {"cross", "hi-auto", "gg-auto", "auto_1", "auto_2"}
+            if not all(obs in valid_obs for obs in self.observables):
+                raise ValueError(
+                    "observables must be a list of 'cross', 'hi-auto', or 'gg-auto'"
+                )
+        if len(self.ells) == 0:
+            raise ValueError("ells must be non-empty")
+
+    def _setup_compiled_model(self, compiled_model=None):
+        """Attach a pre-compiled model or auto-compile from ``ps_dict``."""
+        if compiled_model is not None:
+            is_mult = isinstance(compiled_model, CompiledMultipoleModel)
+            allowed = COMPILED_MULTIPOLE_PARAMS if is_mult else COMPILED_POWER_PARAMS
+            unsupported = sorted(set(self.params_name) - allowed)
+            if unsupported:
+                raise ValueError(
+                    f"Parameters {unsupported} are not supported by "
+                    f"{type(compiled_model).__name__}"
+                )
+            if (
+                hasattr(compiled_model, "n_out_total")
+                and compiled_model.n_out_total != self.data_vector.size
+            ):
+                raise ValueError(
+                    f"compiled_model outputs {compiled_model.n_out_total} values, "
+                    f"but data_vector has size {self.data_vector.size}"
+                )
+            if any(p in self.params_name for p in ("alpha_perp", "alpha_parallel")):
+                if not getattr(compiled_model, "vary_ap", False):
+                    raise ValueError(
+                        "compiled_model was compiled with vary_ap=False but "
+                        "alpha_perp / alpha_parallel is in params_name"
+                    )
+            if isinstance(compiled_model, CompiledPowerSpectrumModel):
+                if any(p in self.params_name for p in ("beam_scale", "sigma_beam_ch")):
+                    if compiled_model._any_beam_active and not compiled_model.vary_beam:
+                        raise ValueError(
+                            "compiled_model was compiled with vary_beam=False but "
+                            "beam_scale / sigma_beam_ch is in params_name"
+                        )
+                self.observables = list(compiled_model.observables)
+                self.ells = compiled_model.ells
+            elif is_mult:
+                self.ells = compiled_model.ells
+            self.compiled_model = compiled_model
+            return
+
+        if self.use_compiled is False:
+            self.compiled_model = None
+            return
+
+        unsupported = sorted(set(self.params_name) - COMPILED_POWER_PARAMS)
+        if unsupported:
+            if self.use_compiled is True:
+                raise ValueError(
+                    f"Parameters {unsupported} are not supported by "
+                    "CompiledPowerSpectrumModel; pass use_compiled='auto' or "
+                    "use_compiled=False to use full PowerSpectrum evaluation."
+                )
+            logger.info(
+                "Falling back to full PowerSpectrum evaluation for parameters %s",
+                unsupported,
+            )
+            self.compiled_model = None
+            return
+
+        ps_tmp = PowerSpectrum(**self.ps_dict)
+        ps_tmp._box_len = self.ps_dict["box_len"]
+        ps_tmp._box_ndim = self.ps_dict["box_ndim"]
+        ps_tmp.propagate_field_k_to_model()
+        if "sigma_beam_ch" in self.params_name and ps_tmp.sigma_beam_ch is None:
+            if self.use_compiled is True:
+                raise ValueError(
+                    "Cannot compile with varying sigma_beam_ch when "
+                    "ps_dict['sigma_beam_ch'] is None."
+                )
+            logger.info(
+                "Falling back to full PowerSpectrum evaluation because "
+                "sigma_beam_ch is None in ps_dict"
+            )
+            self.compiled_model = None
+            return
+
+        vary_beam = any(p in self.params_name for p in ("beam_scale", "sigma_beam_ch"))
+        vary_ap = any(p in self.params_name for p in ("alpha_perp", "alpha_parallel"))
+        self.compiled_model = CompiledPowerSpectrumModel.from_power_spectrum(
+            ps_tmp,
+            observables=self.observables,
+            ells=self.ells,
+            vary_beam=vary_beam,
+            vary_ap=vary_ap,
+        )
+
+    @property
+    def model_blob_shape(self) -> tuple[int, ...]:
+        """Shape of the model vector / blob returned by :meth:`get_model_vector`."""
+        if isinstance(self.compiled_model, CompiledPowerSpectrumModel):
+            if len(self.compiled_model.ells) == 1:
+                return (
+                    len(self.compiled_model.observables),
+                    self.compiled_model.n_bins_per_block,
+                )
+            return (
+                len(self.compiled_model.observables),
+                len(self.compiled_model.ells),
+                self.compiled_model.n_bins_per_block,
+            )
+        if isinstance(self.compiled_model, CompiledMultipoleModel):
+            return (
+                len(self.compiled_model.ells),
+                self.compiled_model.n_out_per_ell,
+            )
+        if self.compiled_model is not None:
+            return (self.data_vector.size,)
+        n_bins = len(self.ps_dict["k1dbins"]) - 1
+        if len(self.ells) == 1:
+            return (len(self.observables), n_bins)
+        return (len(self.observables), len(self.ells), n_bins)
+
+    def _default_init_param(self, param_name: str, prior: tuple) -> float:
+        """Resolve an initial parameter value for walker initialization."""
+        if (
+            self.ps_dict is not None
+            and param_name in self.ps_dict
+            and self.ps_dict[param_name] is not None
+        ):
+            val = self.ps_dict[param_name]
+            return float(np.mean(val)) if isinstance(val, np.ndarray) else float(val)
+        if self.compiled_model is not None:
+            cm = self.compiled_model
+            lookup = {
+                "omega_hi": getattr(cm, "omega_hi_fid", None),
+                "tracer_bias_1": getattr(cm, "tracer_bias_1", None),
+                "tracer_bias_2": getattr(cm, "tracer_bias_2", None),
+                "cross_coeff": getattr(cm, "cross_coeff", None),
+                "sigma_v_1": getattr(cm, "sigma_v_1", None),
+                "sigma_v_2": getattr(cm, "sigma_v_2", None),
+                "f_growth": getattr(cm, "f_growth", None),
+                "beam_scale": 1.0,
+                "sigma_beam_ch": getattr(cm, "sigma_beam_ch_fid", None),
+                "alpha_perp": getattr(cm, "alpha_perp_fid", 1.0),
+                "alpha_parallel": getattr(cm, "alpha_parallel_fid", 1.0),
+                "shot_noise_1": 0.0,
+                "shot_noise_2": 0.0,
+                "cross_shot_noise": 0.0,
+                "shot_noise": 0.0,
+            }
+            if param_name in lookup and lookup[param_name] is not None:
+                return float(lookup[param_name])
+        if prior[0] == "uniform":
+            return 0.5 * (float(prior[1]) + float(prior[2]))
+        return float(prior[1])
 
     def get_model_instance(self, params: list[float] | np.ndarray) -> PowerSpectrum:
         """
@@ -273,6 +465,11 @@ class SamplerBase:
         model_instance : :class:`meer21cm.power.PowerSpectrum`
             The model PS instance to calculate the model vector.
         """
+        if self.ps_dict is None:
+            raise ValueError(
+                "get_model_instance requires ps_dict, which is None when using a "
+                "standalone compiled_model"
+            )
         model_instance = PowerSpectrum(**self.ps_dict)
         model_instance._box_len = self.ps_dict["box_len"]
         model_instance._box_ndim = self.ps_dict["box_ndim"]
@@ -293,32 +490,52 @@ class SamplerBase:
         Returns
         -------
         model_vector : np.ndarray
-            The model vector.
-            The shape is (len(observables), len(k1dbins) - 1).
+            The model vector shaped according to :attr:`model_blob_shape`
+            (``(len(observables), len(k1dbins) - 1)`` for default monopole fits).
         """
+        if self.compiled_model is not None:
+            kw = {name: float(val) for name, val in zip(self.params_name, params)}
+            vec = np.asarray(self.compiled_model.predict(**kw), dtype=float)
+            return vec.reshape(self.model_blob_shape)
+
         model_instance = self.get_model_instance(params)
-        model_vector = np.zeros(
-            (len(self.observables), len(self.ps_dict["k1dbins"]) - 1)
-        )
-        i = 0
+        n_bins = len(self.ps_dict["k1dbins"]) - 1
+        mu_ref = model_instance.mu_mode
+        out_parts = []
         for obs in self.observables:
             if obs == "cross":
-                model_vector[i], _, _ = model_instance.get_1d_power(
-                    model_instance.cross_power_tracer_model,
+                p3d = model_instance.cross_power_tracer_model
+            elif obs in ("hi-auto", "auto_1"):
+                p3d = model_instance.auto_power_tracer_1_model
+            elif obs in ("gg-auto", "auto_2"):
+                p3d = model_instance.auto_power_tracer_2_model
+            for ell in self.ells:
+                p1d, _, _ = model_instance.get_1d_power(
+                    p3d,
                     k1dweights=model_instance.k1dweights,
+                    multipole_ell=ell,
+                    mu_model=mu_ref if ell > 0 else None,
                 )
-            elif obs == "hi-auto":
-                model_vector[i], _, _ = model_instance.get_1d_power(
-                    model_instance.auto_power_tracer_1_model,
-                    k1dweights=model_instance.k1dweights,
-                )
-            elif obs == "gg-auto":
-                model_vector[i], _, _ = model_instance.get_1d_power(
-                    model_instance.auto_power_tracer_2_model,
-                    k1dweights=model_instance.k1dweights,
-                )
-            i += 1
-        return model_vector
+                out_parts.append(p1d)
+        return np.concatenate(out_parts).reshape(self.model_blob_shape)
+
+    def compute_log_likelihood_batch(self, params_batch: np.ndarray) -> np.ndarray:
+        """Vectorized log-likelihood for a batch of shape ``(n_batch, ndim)``."""
+        arr = np.asarray(params_batch, dtype=float)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        if self.compiled_model is not None:
+            kw = {name: arr[:, i] for i, name in enumerate(self.params_name)}
+            models = np.asarray(self.compiled_model.predict_batch(**kw), dtype=float)
+            diff = models - self.data_vector.ravel()[None, :]
+            return -0.5 * np.einsum("ni,ij,nj->n", diff, self.inverse_covariance, diff)
+        inv_cov = self.inverse_covariance
+        data_flat = self.data_vector.ravel()
+        out = np.empty(arr.shape[0], dtype=float)
+        for idx in range(arr.shape[0]):
+            diff = self.get_model_vector(arr[idx]).ravel() - data_flat
+            out[idx] = -0.5 * (diff @ inv_cov @ diff)
+        return out
 
     def compute_log_likelihood(
         self, params: list[float] | np.ndarray
@@ -394,11 +611,17 @@ class SamplerEmcee(SamplerBase):
         If not provided, the Hartlap correction will not be applied.
     do_percival_correction : bool, default False
         Whether to apply the Percival correction to the data covariance matrix.
+    use_compiled : {'auto', True, False}, default 'auto'
+        Forwarded to :class:`SamplerBase`.
+    compiled_model : CompiledPowerSpectrumModel or CompiledMultipoleModel, optional
+        Forwarded to :class:`SamplerBase`.
+    ells : sequence of int, default (0,)
+        Forwarded to :class:`SamplerBase`.
     """
 
     def __init__(
         self,
-        ps_dict: dict,
+        ps_dict: dict | None,
         data_vector: np.ndarray,
         data_covariance: np.ndarray,
         params_name: list[str],
@@ -414,6 +637,9 @@ class SamplerEmcee(SamplerBase):
         do_hartlap_correction: bool = False,
         num_mocks: int | None = None,
         do_percival_correction: bool = False,
+        use_compiled: bool | str = "auto",
+        compiled_model=None,
+        ells: tuple[int, ...] = (0,),
     ):
         self.nwalkers = nwalkers
         self.nsteps = nsteps
@@ -432,6 +658,9 @@ class SamplerEmcee(SamplerBase):
             do_hartlap_correction,
             num_mocks,
             do_percival_correction,
+            use_compiled=use_compiled,
+            compiled_model=compiled_model,
+            ells=ells,
         )
 
     def log_prior_gaussian(self, value, mean, sigma):
@@ -522,9 +751,7 @@ class SamplerEmcee(SamplerBase):
         lp = self.log_prior(params_values)
         if not np.isfinite(lp):
             if self.save_model_blobs:
-                return lp, np.zeros(
-                    (len(self.observables), (len(self.ps_dict["k1dbins"]) - 1))
-                )
+                return lp, np.zeros(self.model_blob_shape)
             return lp
         else:
             if self.save_model_blobs:
@@ -575,7 +802,12 @@ class SamplerEmcee(SamplerBase):
             # TODO: need smarter auto init position
             if start_coord is None:
                 init_pos = np.array(
-                    [self.ps_dict[param_name] for param_name in self.params_name]
+                    [
+                        self._default_init_param(param_name, prior)
+                        for param_name, prior in zip(
+                            self.params_name, self.params_prior
+                        )
+                    ]
                 )
                 # TODO: need smarter auto init position
                 start_coord = (
@@ -740,11 +972,19 @@ class SamplerNautilus(SamplerBase):
         If not provided, the Hartlap correction will not be applied.
     percival_correction : bool, default False
         Whether to apply the Percival correction to the data covariance matrix.
+    use_compiled : {'auto', True, False}, default 'auto'
+        Forwarded to :class:`SamplerBase`. When compiled and ``save_model_blobs``
+        is False, ``nautilus.Sampler`` runs in vectorized batch mode via
+        :meth:`SamplerBase.compute_log_likelihood_batch`.
+    compiled_model : CompiledPowerSpectrumModel or CompiledMultipoleModel, optional
+        Forwarded to :class:`SamplerBase`.
+    ells : sequence of int, default (0,)
+        Forwarded to :class:`SamplerBase`.
     """
 
     def __init__(
         self,
-        ps_dict: dict,
+        ps_dict: dict | None,
         data_vector: np.ndarray,
         data_covariance: np.ndarray,
         params_name: list[str],
@@ -763,6 +1003,9 @@ class SamplerNautilus(SamplerBase):
         do_hartlap_correction: bool = False,
         num_mocks: int | None = None,
         do_percival_correction: bool = False,
+        use_compiled: bool | str = "auto",
+        compiled_model=None,
+        ells: tuple[int, ...] = (0,),
     ):
         self.n_live_points = n_live_points
         self.f_live = f_live
@@ -784,6 +1027,9 @@ class SamplerNautilus(SamplerBase):
             do_hartlap_correction,
             num_mocks,
             do_percival_correction,
+            use_compiled=use_compiled,
+            compiled_model=compiled_model,
+            ells=ells,
         )
 
     def get_nautilus_prior(self):
@@ -798,6 +1044,10 @@ class SamplerNautilus(SamplerBase):
                 dist = norm(loc=self.params_prior[i][1], scale=self.params_prior[i][2])
             prior.add_parameter(param_name, dist=dist)
         return prior
+
+    @property
+    def _use_vectorized_nautilus(self) -> bool:
+        return self.compiled_model is not None and not self.save_model_blobs
 
     def run(self, resume: bool, progress: bool = True, run_sampler: bool = True):
         """
@@ -820,24 +1070,26 @@ class SamplerNautilus(SamplerBase):
         """
         if not self.save:
             resume = False
-        if self.mp_backend == "multiprocessing":
-            pool_func = Pool
-        elif self.mp_backend == "mpi":
-            from mpi4py.futures import MPIPoolExecutor
+        use_vec = self._use_vectorized_nautilus
+        like_fn = (
+            self.compute_log_likelihood_batch
+            if use_vec
+            else self.compute_log_likelihood
+        )
+        filepath = self.save_filename if self.save else None
 
-            pool_func = MPIPoolExecutor
-        with pool_func(self.nthreads) as pool:
+        def _build_and_run(pool_arg):
             sampler = nautilus.Sampler(
                 self.get_nautilus_prior(),
-                self.compute_log_likelihood,
+                like_fn,
                 pass_dict=False,
-                pool=pool,
+                vectorized=use_vec,
+                pool=pool_arg,
                 n_live=self.n_live_points,
                 resume=resume,
-                filepath=self.save_filename,
+                filepath=filepath,
             )
-            # nautilus does not timeout properly, so no test coverage for this
-            if run_sampler:  # pragma: no cover
+            if run_sampler:
                 sampler.run(
                     f_live=self.f_live,
                     n_shell=self.n_shell,
@@ -846,7 +1098,23 @@ class SamplerNautilus(SamplerBase):
                     verbose=progress,
                     timeout=self.timeout,
                 )
-        return sampler
+            return sampler
+
+        if self.mp_backend == "multiprocessing":
+            if use_vec and self.nthreads <= 1:
+                return _build_and_run(None)
+            with Pool(self.nthreads) as pool:
+                pool_arg = (None, pool) if use_vec else pool
+                return _build_and_run(pool_arg)
+        elif self.mp_backend == "mpi":
+            from mpi4py.futures import MPIPoolExecutor
+
+            with MPIPoolExecutor(self.nthreads) as pool:
+                pool_arg = (None, pool) if use_vec else pool
+                return _build_and_run(pool_arg)
+        raise ValueError(
+            f"Unknown mp_backend {self.mp_backend!r}; expected 'multiprocessing' or 'mpi'"
+        )
 
     def get_posterior(self, sampler: nautilus.Sampler | None = None):
         """
@@ -869,10 +1137,17 @@ class SamplerNautilus(SamplerBase):
             If ``save_model_blobs`` is True, the fourth element is the model blobs.
         """
         if sampler is None:
+            use_vec = self._use_vectorized_nautilus
+            like_fn = (
+                self.compute_log_likelihood_batch
+                if use_vec
+                else self.compute_log_likelihood
+            )
             sampler = nautilus.Sampler(
                 self.get_nautilus_prior(),
-                self.compute_log_likelihood,
+                like_fn,
                 pass_dict=False,
+                vectorized=use_vec,
                 filepath=self.save_filename,
             )
         return sampler.posterior(return_blobs=self.save_model_blobs)

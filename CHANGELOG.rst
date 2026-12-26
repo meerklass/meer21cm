@@ -4,6 +4,18 @@ Releases
 dev
 ------
 
+* add ``CompiledPowerSpectrumModel`` and ``CompiledMultipoleModel``
+  (``meer21cm.compiled``, accessible via ``PowerSpectrum.compile_model`` and
+  ``WindowedMultipoleModel.compile_model``): exact Parseval-adjoint compiled,
+  pickle-safe vectorized forward models with zero 3D FFTs at evaluation time
+  (supporting multi-observable 1D/multipole/cylindrical binning, varying dish
+  beam ``beam_scale`` / ``sigma_beam_ch``, full Alcock--Paczynski
+  ``alpha_perp`` / ``alpha_parallel``, ``f_growth``, and window-convolved shot
+  noise), cached sparse 3D-to-1D/cylindrical ``BinningOperator`` matrices on
+  ``PowerSpectrum`` (``binning_1d_cache``, ``binning_cy_cache``), automatic
+  compiled and vectorized batch fast paths in ``SamplerEmcee`` and
+  ``SamplerNautilus`` (with transparent fallback for CAMB cosmology
+  parameters), and the ``compiled_power_inference`` cookbook notebook
 * transfer function can load precomputed HI and galaxy mocks, return several
   multipoles, and apply the cleaning matrix to the combined map
 * add ``LineOfSightPowerSpectrum`` (``meer21cm.los``): the one-dimensional

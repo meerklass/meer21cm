@@ -21,6 +21,7 @@ Theory Recipes
     cookbook/survey_dimension
     cookbook/mode_mixing
     cookbook/obs_effect_model
+    cookbook/compiled_power_inference
 
 Data Analysis Recipes
 ---------------------

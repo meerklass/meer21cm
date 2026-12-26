@@ -31,3 +31,16 @@ def test_dir_los():
         is meer21cm.los_model.TransverseProjectionModel
     )
     assert meer21cm.CompiledStackingModel is meer21cm.stack.CompiledStackingModel
+
+
+def test_dir_compiled():
+    import meer21cm
+    import meer21cm.compiled
+
+    assert "CompiledPowerSpectrumModel" in dir(meer21cm)
+    assert "CompiledMultipoleModel" in dir(meer21cm)
+    assert (
+        meer21cm.CompiledPowerSpectrumModel
+        is meer21cm.compiled.CompiledPowerSpectrumModel
+    )
+    assert meer21cm.CompiledMultipoleModel is meer21cm.compiled.CompiledMultipoleModel

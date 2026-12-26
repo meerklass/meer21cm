@@ -1,6 +1,14 @@
 meer21cm package
 ================
 
+meer21cm.compiled module
+------------------------
+
+.. automodule:: meer21cm.compiled
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 meer21cm.cosmology module
 -------------------------
 

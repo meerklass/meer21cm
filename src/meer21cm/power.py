@@ -29,8 +29,12 @@ from .grid import (
 )
 from .model import ModelPowerSpectrum
 from .power_ops import (
+    BinningOperator,
+    adjoint_window_conv_kernel,
     bin_3d_to_1d,
     bin_3d_to_cy,
+    build_1d_binning_matrix,
+    build_cy_binning_matrix,
     gaussian_beam_attenuation,
     get_fourier_density,
     get_gaussian_noise_floor,
@@ -44,6 +48,7 @@ from .power_ops import (
     get_vec_mode,
     get_x_vector,
     power_weights_renorm,
+    precompute_window_conv_kernel,
     step_window_attenuation,
 )
 from .util import (
@@ -64,13 +69,17 @@ from .dataanalysis import Specification  # noqa: F401
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "BinningOperator",
     "FieldPowerSpectrum",
     "ModelPowerSpectrum",
     "PowerSpectrum",
     "LightconeGriddingMixin",
     "Specification",
+    "adjoint_window_conv_kernel",
     "bin_3d_to_1d",
     "bin_3d_to_cy",
+    "build_1d_binning_matrix",
+    "build_cy_binning_matrix",
     "find_ch_id",
     "fourier_window_for_assignment",
     "freq_to_redshift",
@@ -350,6 +359,8 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
         self._random_selection = None
         self._selection_angular = None
         self._selection_n_w = None
+        self._binning_1d_cache = None
+        self._binning_cy_cache = None
 
     def read_random_selection(
         self,
@@ -558,6 +569,149 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
             mu = np.nan_to_num(kpara[None, None, :] / self.kmode)
         self.mumode = np.clip(mu, -1.0, 1.0)
 
+    @property
+    @tagging("box")
+    def binning_1d_cache(self):
+        """Cached sparse 3D-to-1D :class:`BinningOperator` instances keyed by bin config."""
+        if self._binning_1d_cache is None:
+            self._binning_1d_cache = {}
+        return self._binning_1d_cache
+
+    @property
+    @tagging("box")
+    def binning_cy_cache(self):
+        """Cached sparse 3D-to-cylindrical :class:`BinningOperator` instances keyed by bin config."""
+        if self._binning_cy_cache is None:
+            self._binning_cy_cache = {}
+        return self._binning_cy_cache
+
+    def _get_1d_binning_operator(
+        self,
+        k1dbins=None,
+        k1dweights=None,
+        k_xyz_min=None,
+        k_xyz_max=None,
+        k_perppara_min=None,
+        k_perppara_max=None,
+        multipole_ell=0,
+        mu_model=None,
+    ):
+        """Return a cached sparse 3D-to-1D :class:`BinningOperator` for the requested cuts."""
+        if k1dbins is None:
+            k1dbins = self.k1dbins
+        edges = np.asarray(k1dbins, dtype=float)
+        if k1dweights is None:
+            k1dweights = self.k1dweights
+        w_key = (
+            None
+            if k1dweights is None
+            else np.asarray(k1dweights, dtype=float).tobytes()
+        )
+        ell_int = int(multipole_ell)
+        if ell_int == 0:
+            mu_arr = None
+            mu_key = None
+        else:
+            mu_src = self.mumode if mu_model is None else mu_model
+            mu_arr = np.asarray(mu_src, dtype=float)
+            mu_key = mu_arr.tobytes()
+
+        def _norm_cut(c):
+            return None if c is None else tuple(float(v) for v in c)
+
+        key = (
+            edges.tobytes(),
+            w_key,
+            _norm_cut(k_xyz_min),
+            _norm_cut(k_xyz_max),
+            _norm_cut(k_perppara_min),
+            _norm_cut(k_perppara_max),
+            ell_int,
+            mu_key,
+        )
+        cache = self.binning_1d_cache
+        if key not in cache:
+            if k1dweights is None:
+                eff_weights = np.ones_like(self.k_mode, dtype=float)
+            else:
+                eff_weights = np.array(k1dweights, dtype=float, copy=True)
+            slicer = get_nd_slicer()
+            if k_xyz_min is not None:
+                for i in range(len(self.k_vec)):
+                    eff_weights *= (np.abs(self.k_vec[i]) >= k_xyz_min[i])[slicer[i]]
+            if k_xyz_max is not None:
+                for i in range(len(self.k_vec)):
+                    eff_weights *= (np.abs(self.k_vec[i]) <= k_xyz_max[i])[slicer[i]]
+            if k_perppara_min is not None:
+                eff_weights *= (np.abs(self.k_perp) >= k_perppara_min[0])[:, :, None]
+                eff_weights *= (np.abs(self.k_para) >= k_perppara_min[1])[None, None, :]
+            if k_perppara_max is not None:
+                eff_weights *= (np.abs(self.k_perp) <= k_perppara_max[0])[:, :, None]
+                eff_weights *= (np.abs(self.k_para) <= k_perppara_max[1])[None, None, :]
+            eff_weights[0, 0, 0] = 0.0
+            if ell_int == 0:
+                mult_fac = None
+            else:
+                mult_fac = np.poly1d(legendre_polynomial_with_factor(ell_int))(mu_arr)
+            cache[key] = build_1d_binning_matrix(
+                self.k_mode,
+                edges,
+                weights=eff_weights,
+                multipole_factor=mult_fac,
+            )
+        return cache[key]
+
+    def _get_cy_binning_operator(
+        self,
+        kperpbins=None,
+        kparabins=None,
+        kcyweights=None,
+        multipole_ell=0,
+        mu_model=None,
+    ):
+        """Return a cached sparse 3D-to-cylindrical :class:`BinningOperator`."""
+        if kperpbins is None:
+            kperpbins = self.kperpbins
+        if kparabins is None:
+            kparabins = self.kparabins
+        kp_edges = np.asarray(kperpbins, dtype=float)
+        kz_edges = np.asarray(kparabins, dtype=float)
+        w_key = (
+            None
+            if kcyweights is None
+            else np.asarray(kcyweights, dtype=float).tobytes()
+        )
+        ell_int = int(multipole_ell)
+        if ell_int == 0:
+            mu_arr = None
+            mu_key = None
+        else:
+            mu_src = self.mumode if mu_model is None else mu_model
+            mu_arr = np.asarray(mu_src, dtype=float)
+            mu_key = mu_arr.tobytes()
+
+        key = (kp_edges.tobytes(), kz_edges.tobytes(), w_key, ell_int, mu_key)
+        cache = self.binning_cy_cache
+        if key not in cache:
+            if kcyweights is None:
+                eff_weights = np.ones_like(self.k_mode, dtype=float)
+            else:
+                eff_weights = np.array(kcyweights, dtype=float, copy=True)
+            eff_weights[0, 0, 0] = 0.0
+            if ell_int == 0:
+                mult_fac = None
+            else:
+                mult_fac = np.poly1d(legendre_polynomial_with_factor(ell_int))(mu_arr)
+            cache[key] = build_cy_binning_matrix(
+                self.k_perp,
+                self.k_para,
+                kp_edges,
+                kz_edges,
+                weights=eff_weights,
+                multipole_factor=mult_fac,
+            )
+        return cache[key]
+
     def get_1d_power(
         self,
         power3d,
@@ -575,6 +729,9 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
         If the input ``power3d`` is a string, it is assumed to be an attribute of the class,
         for example ``auto_power_3d_1``.
         Also see :meth:`meer21cm.power.bin_3d_to_1d` for more details.
+
+        Uses a cached sparse binning matrix (:attr:`binning_1d_cache`) so
+        repeated evaluations avoid recomputing bin indices.
 
         By default the 1D power spectrum is calculated for the monopole.
         Passing ``multipole_ell`` will calculate the 1D power spectrum for the given multipole.
@@ -611,57 +768,20 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
         nmodes: np.ndarray
             The number of modes in each bin.
         """
-        if k1dbins is None:
-            k1dbins = self.k1dbins
-        if k1dweights is None:
-            k1dweights = self.k1dweights
-        # if still None, use equal weights
-        if k1dweights is None:
-            k1dweights = np.ones_like(self.k_mode)
         if isinstance(power3d, str):
             power3d = getattr(self, power3d)
-        # filter k-modes
-        slicer = get_nd_slicer()
-        k_3d_sel_min = 1.0
-        if k_xyz_min is not None:
-            k_3d_sel_min = [
-                ((np.abs(self.k_vec[i]) >= k_xyz_min[i]))[slicer[i]]
-                for i in range(len(self.k_vec))
-            ]
-            k_3d_sel_min = k_3d_sel_min[0] * k_3d_sel_min[1] * k_3d_sel_min[2]
-        k_3d_sel_max = 1.0
-        if k_xyz_max is not None:
-            k_3d_sel_max = [
-                ((np.abs(self.k_vec[i]) <= k_xyz_max[i]))[slicer[i]]
-                for i in range(len(self.k_vec))
-            ]
-            k_3d_sel_max = k_3d_sel_max[0] * k_3d_sel_max[1] * k_3d_sel_max[2]
-        k_cy_sel_min = 1.0
-        if k_perppara_min is not None:
-            k_cy_sel_min = ((np.abs(self.k_perp) >= k_perppara_min[0]))[:, :, None] * (
-                (np.abs(self.k_para) >= k_perppara_min[1])
-            )[None, None, :]
-        k_cy_sel_max = 1.0
-        if k_perppara_max is not None:
-            k_cy_sel_max = ((np.abs(self.k_perp) <= k_perppara_max[0]))[:, :, None] * (
-                (np.abs(self.k_para) <= k_perppara_max[1])
-            )[None, None, :]
-        k1dweights = (
-            k1dweights * k_3d_sel_min * k_3d_sel_max * k_cy_sel_min * k_cy_sel_max
+        op = self._get_1d_binning_operator(
+            k1dbins=k1dbins,
+            k1dweights=k1dweights,
+            k_xyz_min=k_xyz_min,
+            k_xyz_max=k_xyz_max,
+            k_perppara_min=k_perppara_min,
+            k_perppara_max=k_perppara_max,
+            multipole_ell=multipole_ell,
+            mu_model=mu_model,
         )
-        k1dweights[0, 0, 0] = 0.0
-        if mu_model is None:
-            mu_model = self.mumode
-        multipole_factor = np.poly1d(legendre_polynomial_with_factor(multipole_ell))(
-            mu_model
-        )
-        power1d, k1deff, nmodes = bin_3d_to_1d(
-            power3d * multipole_factor,
-            self.k_mode,
-            k1dbins,
-            weights=k1dweights,
-        )
-        return power1d, k1deff, nmodes
+        power1d = op.apply(power3d)
+        return power1d, op.k_eff.copy(), op.nmodes.copy()
 
     def get_cy_power(
         self,
@@ -677,6 +797,10 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
         If the input ``power3d`` is a string, it is assumed to be an attribute of the class,
         for example ``auto_power_3d_1``.
         Also see :meth:`meer21cm.power.bin_3d_to_cy` for more details.
+
+        Uses a cached sparse cylindrical binning matrix
+        (:attr:`binning_cy_cache`) so repeated evaluations avoid recomputing
+        bin indices.
 
         Passing ``multipole_ell`` will calculate the cylindrical power spectrum multiplied by the Legendre polynomial.
 
@@ -704,47 +828,17 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
         weightscy: np.ndarray
             The weights for the cylindrical k-modes.
         """
-        if kperpbins is None:
-            kperpbins = self.kperpbins
-        if kparabins is None:
-            kparabins = self.kparabins
-        if kcyweights is None:
-            kcyweights = np.ones_like(self.k_mode)
         if isinstance(power3d, str):
             power3d = getattr(self, power3d)
-        kcyweights[0, 0, 0] = 0.0
-        if mu_model is None:
-            mu_model = self.mumode
-        multipole_factor = np.poly1d(legendre_polynomial_with_factor(multipole_ell))(
-            mu_model
+        op = self._get_cy_binning_operator(
+            kperpbins=kperpbins,
+            kparabins=kparabins,
+            kcyweights=kcyweights,
+            multipole_ell=multipole_ell,
+            mu_model=mu_model,
         )
-        powercy = bin_3d_to_cy(
-            power3d * multipole_factor,
-            self.k_perp,
-            kperpbins,
-            weights=kcyweights,
-        )
-        weightscy = bin_3d_to_cy(
-            kcyweights,
-            self.k_perp,
-            kperpbins,
-            weights=kcyweights,
-            average=False,
-        )
-        powercy = bin_3d_to_cy(
-            powercy,
-            np.abs(self.k_para),
-            kparabins,
-            weights=weightscy,
-        )
-        weightscy = bin_3d_to_cy(
-            weightscy,
-            np.abs(self.k_para),
-            kparabins,
-            weights=weightscy,
-            average=False,
-        )
-        return powercy, weightscy
+        powercy = op.apply(power3d)
+        return powercy, op.weight_sum.copy()
 
     def map_sampling(self, sampling_resol=None, p=1):
         """
@@ -824,8 +918,8 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
         Uses ``field_1_D`` when it is set, otherwise ``field_1``, together
         with ``weights_1``, ``weights_field_1``, ``field_1_R`` and
         ``field_1_alpha``. The Poisson variance is ``field_1_D2`` and
-        ``field_1_R2``, the paint of the squared weights, when they are set. ``unitless_1`` 
-        selects the mean-divided count formula. 
+        ``field_1_R2``, the paint of the squared weights, when they are set. ``unitless_1``
+        selects the mean-divided count formula.
         The result includes :math:`C_{\\rm MAS}(\\mathbf{k})`.
 
         Returns
@@ -843,7 +937,7 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
         Uses ``field_2_D`` when it is set, otherwise ``field_2``, together
         with ``weights_2``, ``weights_field_2``, ``field_2_R`` and
         ``field_2_alpha``. The Poisson variance is ``field_2_D2`` and
-        ``field_2_R2``, the paint of the squared weights, when they are set. ``unitless_2`` 
+        ``field_2_R2``, the paint of the squared weights, when they are set. ``unitless_2``
         selects the mean-divided count formula. With ``field_2_has_random`` True the amplitude is that of
         :math:`F = D - \\alpha R`. The result includes
         :math:`C_{\\rm MAS}(\\mathbf{k})`.
@@ -902,3 +996,57 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
             / np.prod(self.box_resol)
         )
         return n_bar2 / n_bar
+
+    def compile_model(
+        self,
+        *,
+        observables=("cross",),
+        ells=(0,),
+        mode="1d",
+        include_mean_amp=True,
+        vary_beam="auto",
+        vary_ap=False,
+        k1dbins=None,
+        k1dweights=None,
+        k_xyz_min=None,
+        k_xyz_max=None,
+        k_perppara_min=None,
+        k_perppara_max=None,
+        kperpbins=None,
+        kparabins=None,
+        kcyweights=None,
+        mu_convention="fiducial",
+        transfer=None,
+    ):
+        """Compile a standalone, pickle-safe :class:`~meer21cm.compiled.CompiledPowerSpectrumModel`.
+
+        Pre-contracts the exact Parseval adjoint of 3D survey-window
+        convolution (:func:`~meer21cm.power_ops.get_modelpk_conv`) and 1D,
+        multipole, or cylindrical binning so inference loops evaluate with
+        zero 3D FFTs and no ``astropy`` / ``CAMB`` dependencies.
+
+        See :meth:`meer21cm.compiled.CompiledPowerSpectrumModel.from_power_spectrum`
+        for full parameter documentation.
+        """
+        from .compiled import CompiledPowerSpectrumModel
+
+        return CompiledPowerSpectrumModel.from_power_spectrum(
+            self,
+            observables=observables,
+            ells=ells,
+            mode=mode,
+            include_mean_amp=include_mean_amp,
+            vary_beam=vary_beam,
+            vary_ap=vary_ap,
+            k1dbins=k1dbins,
+            k1dweights=k1dweights,
+            k_xyz_min=k_xyz_min,
+            k_xyz_max=k_xyz_max,
+            k_perppara_min=k_perppara_min,
+            k_perppara_max=k_perppara_max,
+            kperpbins=kperpbins,
+            kparabins=kparabins,
+            kcyweights=kcyweights,
+            mu_convention=mu_convention,
+            transfer=transfer,
+        )
