@@ -1139,6 +1139,11 @@ def run_tf_calculation_cross(
     hi_stem="HI_mock_",
     gal_stem="gal_mock_",
     cleaned_data="auto",
+    *,
+    projection_matrix=None,
+    gridding_matrix=None,
+    beam_fft=None,
+    lognormal_kernel=None,
 ):
     """
     Run the transfer function calculation by calculating the ratio of the 1D cross-power spectrum of
@@ -1268,7 +1273,21 @@ def run_tf_calculation_cross(
             w_HI_mock = mock.w_HI.copy()
             mock.W_HI = np.ones_like(mock.W_HI)
             mock.w_HI = np.ones_like(mock.w_HI)
-        mock.data = mock.propagate_mock_field_to_data(mock.mock_tracer_field_1)
+        if lognormal_kernel is not None and mock.density == "lognormal":
+            mock.get_enclosing_box()
+            k_key = (
+                "rsd",
+                float(mock.tracer_bias_1),
+                float(mock.sigma_v_1),
+                float(mock.sigma_z_1),
+                mock.real_dtype,
+            )
+            mock.lognormal_kernel_cache[k_key] = lognormal_kernel
+        mock.data = mock.propagate_mock_field_to_data(
+            mock.mock_tracer_field_1,
+            projection_matrix=projection_matrix,
+            beam_fft=beam_fft,
+        )
         mock.propagate_mock_tracer_to_gal_cat()
         if unmask_during_mock:
             mock.W_HI = W_HI_mock
@@ -1293,7 +1312,7 @@ def run_tf_calculation_cross(
     mock.downres_factor_radial = downres_factor_radial
     mock.downres_factor_transverse = downres_factor_transverse
     mock.get_enclosing_box()
-    mock_map_rg, _, _ = mock.grid_data_to_field()
+    mock_map_rg, _, _ = mock.grid_data_to_field(gridding_matrix=gridding_matrix)
     mockgal_map_rg, _, _ = mock.grid_gal_to_field()
     mock.field_1 = mock_map_rg
     mock.weights_field_1 = weights_field_1
@@ -1366,7 +1385,7 @@ def run_tf_calculation_cross(
             out=np.zeros_like(mock.data, dtype=float),
             where=valid_dilution,
         )
-    mock_map_rg, _, _ = mock.grid_data_to_field()
+    mock_map_rg, _, _ = mock.grid_data_to_field(gridding_matrix=gridding_matrix)
     mock.field_1 = mock_map_rg
     mock.weights_field_1 = weights_field_1
     mock.weights_grid_1 = weights_grid_1
@@ -1408,6 +1427,11 @@ def run_tf_calculation_auto(
     hi_stem="HI_mock_",
     gal_stem="gal_mock_",
     cleaned_data="auto",
+    *,
+    projection_matrix=None,
+    gridding_matrix=None,
+    beam_fft=None,
+    lognormal_kernel=None,
 ):
     """
     Run the transfer function calculation by calculating the ratio between the 1D power spectrum of
@@ -1500,7 +1524,21 @@ def run_tf_calculation_auto(
             w_HI_mock = mock.w_HI.copy()
             mock.W_HI = np.ones_like(mock.W_HI)
             mock.w_HI = np.ones_like(mock.w_HI)
-        mock.data = mock.propagate_mock_field_to_data(mock.mock_tracer_field_1)
+        if lognormal_kernel is not None and mock.density == "lognormal":
+            mock.get_enclosing_box()
+            k_key = (
+                "rsd",
+                float(mock.tracer_bias_1),
+                float(mock.sigma_v_1),
+                float(mock.sigma_z_1),
+                mock.real_dtype,
+            )
+            mock.lognormal_kernel_cache[k_key] = lognormal_kernel
+        mock.data = mock.propagate_mock_field_to_data(
+            mock.mock_tracer_field_1,
+            projection_matrix=projection_matrix,
+            beam_fft=beam_fft,
+        )
         if unmask_during_mock:
             mock.W_HI = W_HI_mock
             mock.w_HI = w_HI_mock
@@ -1520,7 +1558,7 @@ def run_tf_calculation_auto(
     mock.downres_factor_radial = downres_factor_radial
     mock.downres_factor_transverse = downres_factor_transverse
     mock.get_enclosing_box()
-    mock_map_rg_before, _, _ = mock.grid_data_to_field()
+    mock_map_rg_before, _, _ = mock.grid_data_to_field(gridding_matrix=gridding_matrix)
     mock.field_1 = mock_map_rg_before
     mock.weights_field_1 = weights_field_1
     mock.weights_grid_1 = weights_grid_1
@@ -1569,7 +1607,7 @@ def run_tf_calculation_auto(
             if cleaned_data is not None:
                 cleaned = cleaned - cleaned_data
     mock.data = cleaned
-    mock_map_rg_cleaned, _, _ = mock.grid_data_to_field()
+    mock_map_rg_cleaned, _, _ = mock.grid_data_to_field(gridding_matrix=gridding_matrix)
     mock.field_1 = mock_map_rg_before
     mock.weights_field_1 = weights_field_1
     mock.weights_grid_1 = weights_grid_1

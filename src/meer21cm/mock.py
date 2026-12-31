@@ -364,8 +364,10 @@ class MockSimulation(PowerSpectrum):
             "_mock_amp_2",
             "_tot_num_source_in_box",
             "_dndz_renorm",
+            "_dndz_box_weight",
             "_galaxy_selection",
             "_sky_selection_density",
+            "_lognormal_kernel_cache",
         ]
         for attr in init_attr:
             setattr(self, attr, None)
@@ -614,6 +616,35 @@ class MockSimulation(PowerSpectrum):
             dn_channel = self.discrete_source_dndz(self.z_ch)
             renorm = self.survey_volume / (dn_channel * volume_per_channel).sum()
             self._dndz_renorm = lambda z: self.discrete_source_dndz(z) * renorm
+
+    @property
+    @tagging("cosmo_model", "nu", "box", "discrete")
+    def dndz_box_weight(self):
+        """Cached per-voxel redshift weight ``dndz_renorm(box_voxel_redshift)``."""
+        if self._dndz_box_weight is None:
+            self._dndz_box_weight = np.asarray(
+                self.dndz_renorm(self.box_voxel_redshift), dtype=self.real_dtype
+            )
+        return self._dndz_box_weight
+
+    @property
+    @tagging(
+        "cosmo_model",
+        "nu",
+        "mock",
+        "box",
+        "kmode",
+        "mumode",
+        "rsd",
+        "tracer_1",
+        "tracer_2",
+        "cross_coeff",
+    )
+    def lognormal_kernel_cache(self):
+        """Cached ``(Delta_G, sigma_sq)`` lognormal kernels (persists across seeds)."""
+        if self._lognormal_kernel_cache is None:
+            self._lognormal_kernel_cache = {}
+        return self._lognormal_kernel_cache
 
     @property
     def highres_sim(self):
@@ -960,15 +991,30 @@ class MockSimulation(PowerSpectrum):
         delta_x = self.get_mock_field_from_power(power_array)
         return delta_x
 
-    def get_mock_field_from_power(self, power_array):
+    def get_mock_field_from_power(self, power_array, lognormal_kernel=None):
         """
         Generate a mock field that follows the input matter power
         spectrum ``power_array``.
+
+        Parameters
+        ----------
+        power_array : ndarray or None
+            Target 3D power spectrum on the rFFT grid (may be ``None`` when
+            ``lognormal_kernel`` is provided).
+        lognormal_kernel : tuple of (ndarray, float), optional
+            Precomputed ``(Delta_G, sigma_sq)`` from
+            :func:`prepare_lognormal_kernel` to skip 3 of 5 full 3D FFTs.
         """
         logger.info(
             f"invoking {inspect.currentframe().f_code.co_name} assuming {self.density} distribution"
         )
         if self.density == "lognormal":
+            if lognormal_kernel is not None:
+                delta_g, sigma_sq = lognormal_kernel
+                delta_x = generate_lognormal_field_from_kernel(
+                    self.box_ndim, self.box_len, delta_g, sigma_sq, self.seed
+                )
+                return np.asarray(delta_x, dtype=self.real_dtype)
             backend = generate_lognormal_field
         elif self.density == "gaussian":
             backend = generate_gaussian_field
@@ -1341,8 +1387,30 @@ class MockSimulation(PowerSpectrum):
         elif self.kaiser_rsd:
             if self.box_ndim is None:
                 self.get_enclosing_box()
-            power_array = getattr(self, f"auto_power_tracer_{tracer_i}_model_noobs")
-            delta_x = self.get_mock_field_from_power(power_array)
+            if self.density == "lognormal":
+                cache_key = (
+                    "rsd",
+                    float(getattr(self, f"tracer_bias_{tracer_i}")),
+                    float(getattr(self, f"sigma_v_{tracer_i}")),
+                    float(getattr(self, f"sigma_z_{tracer_i}")),
+                    self.real_dtype,
+                )
+                kernel = self.lognormal_kernel_cache.get(cache_key)
+                if kernel is None:
+                    power_array = getattr(
+                        self, f"auto_power_tracer_{tracer_i}_model_noobs"
+                    )
+                    kernel = prepare_lognormal_kernel(
+                        self.box_ndim,
+                        self.box_len,
+                        np.asarray(power_array, dtype=self.real_dtype),
+                        ps_has_volume=True,
+                    )
+                    self.lognormal_kernel_cache[cache_key] = kernel
+                delta_x = self.get_mock_field_from_power(None, lognormal_kernel=kernel)
+            else:
+                power_array = getattr(self, f"auto_power_tracer_{tracer_i}_model_noobs")
+                delta_x = self.get_mock_field_from_power(power_array)
         else:
             delta_x = getattr(self, f"mock_tracer_field_{tracer_i}_r")
         logger.info(
@@ -1495,13 +1563,24 @@ class MockSimulation(PowerSpectrum):
         active = self._active_selection()
         if active is None:
             dndz_renorm_fnc = self.dndz_renorm
+            dndz_full_box = (
+                self.dndz_box_weight
+                if self.batch_number == 1
+                else self._dndz_box_weight
+            )
             selection_weight = None
         else:
             dndz_renorm_fnc = None
+            dndz_full_box = None
             selection_weight, _total = self._selection_weight(active)
         for z_sel, density_chunk in self._iter_field_los_chunks(density_field):
             if selection_weight is None:
-                dndz_prob_chunk = dndz_renorm_fnc(self.box_voxel_redshift[..., z_sel])
+                if dndz_full_box is not None:
+                    dndz_prob_chunk = dndz_full_box[..., z_sel]
+                else:
+                    dndz_prob_chunk = dndz_renorm_fnc(
+                        self.box_voxel_redshift[..., z_sel]
+                    )
             else:
                 dndz_prob_chunk = selection_weight[..., z_sel]
             tracer_positions_i = self._sample_tracer_positions_from_density_chunk(
@@ -1663,16 +1742,25 @@ class MockSimulation(PowerSpectrum):
             f"setting ra_gal, dec_gal, z_gal with trim={trim}"
         )
 
-    def _propagate_mock_field_to_data_wcs(self, field, beam=True, average=True):
+    def _propagate_mock_field_to_data_wcs(
+        self,
+        field,
+        beam=True,
+        average=True,
+        projection_matrix=None,
+        beam_fft=None,
+    ):
         """
         Project a box mock field onto the native WCS map grid (optionally beam-smooth).
         """
-        if self.sigma_beam_ch is None:
+        if self.sigma_beam_ch is None and beam_fft is None:
             beam = False
         wproj = self.wproj
         num_pix_x = self.num_pix_x
         num_pix_y = self.num_pix_y
         if self.flat_sky:
+            if projection_matrix is not None:
+                raise ValueError("projection_matrix is not used when flat_sky=True.")
             field_dtype = real_dtype_from_array(field)
             map_out = np.zeros(
                 (num_pix_x, num_pix_y, self.nu.size),
@@ -1682,68 +1770,59 @@ class MockSimulation(PowerSpectrum):
                 map_out[..., ch_sel] = field_chunk
             map_counts = np.ones_like(map_out, dtype=field_dtype)
         else:
-            map_out = None
-            map_counts = None
-            for ch_sel, field_chunk in self._iter_field_los_chunks(field):
-                map_i, counts_i = self._project_field_chunk_to_sky_map(
-                    field_chunk,
-                    ch_sel,
-                    average=average,
+            mat = (
+                self.box_to_sky_matrix
+                if projection_matrix is None
+                else projection_matrix
+            )
+            map_out, map_counts = self.grid_field_to_sky_map(
+                field,
+                average=average,
+                mask=False,
+                wproj=wproj,
+                num_pix_x=num_pix_x,
+                num_pix_y=num_pix_y,
+                projection_matrix=mat,
+            )
+        if beam:
+            if beam_fft is not None:
+                map_out, _ = weighted_convolution(
+                    map_out,
+                    None,
+                    None,
+                    return_weights=False,
+                    beam_fft=beam_fft,
+                )
+            else:
+                map_out = self._apply_weighted_convolution_in_batches(
+                    map_out,
+                    map_counts,
+                    beam_image=None,
                     wproj=wproj,
                     num_pix_x=num_pix_x,
                     num_pix_y=num_pix_y,
                 )
-                if map_out is None:
-                    map_out = np.zeros_like(map_i)
-                    map_counts = np.zeros_like(counts_i)
-                if average:
-                    map_out += map_i * counts_i
-                else:
-                    map_out += map_i
-                map_counts += counts_i
-                del map_i, counts_i
-            if average:
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    map_out = np.nan_to_num(map_out / map_counts)
-        if beam:
-            map_out = self._apply_weighted_convolution_in_batches(
-                map_out,
-                map_counts,
-                beam_image=None,
-                wproj=wproj,
-                num_pix_x=num_pix_x,
-                num_pix_y=num_pix_y,
-            )
         return map_out
 
-    def _propagate_mock_field_to_data_healpix(self, field, beam=True, average=True):
+    def _propagate_mock_field_to_data_healpix(
+        self,
+        field,
+        beam=True,
+        average=True,
+        projection_matrix=None,
+    ):
         """
         Project a box mock field onto the sparse HEALPix map (optional harmonic beam smoothing).
-
-        Gridding uses :meth:`~meer21cm.power.PowerSpectrum.grid_field_to_sky_map` on LOS
-        chunks; sums and voxel counts are merged like the curved-sky WCS path. Beam
-        convolution uses :meth:`~meer21cm.dataanalysis.Specification.convolve_data`
-        with ``kernel=None`` (harmonic smoothing).
         """
         if self.sigma_beam_ch is None:
             beam = False
-        map_out = None
-        map_counts = None
-        for ch_sel, field_chunk in self._iter_field_los_chunks(field):
-            map_i, counts_i = self.grid_field_to_sky_map(
-                field_chunk,
-                average=False,
-                mask=False,
-                los_sel=ch_sel,
-            )
-            if map_out is None:
-                map_out = np.zeros_like(map_i)
-                map_counts = np.zeros_like(counts_i)
-            map_out += map_i
-            map_counts += counts_i
-        if average:
-            with np.errstate(divide="ignore", invalid="ignore"):
-                map_out = np.nan_to_num(map_out / map_counts)
+        mat = self.box_to_sky_matrix if projection_matrix is None else projection_matrix
+        map_out, map_counts = self.grid_field_to_sky_map(
+            field,
+            average=average,
+            mask=False,
+            projection_matrix=mat,
+        )
         if beam:
             wt = (map_counts > 0).astype(self.real_dtype)
             map_out, _ = self.convolve_data(
@@ -1755,7 +1834,13 @@ class MockSimulation(PowerSpectrum):
         return map_out
 
     def propagate_mock_field_to_data(
-        self, field, beam=True, highres_sim=None, average=True
+        self,
+        field,
+        beam=True,
+        highres_sim=None,
+        average=True,
+        projection_matrix=None,
+        beam_fft=None,
     ):
         """
         Grid the mock tracer field onto the sky map cube.
@@ -1773,6 +1858,13 @@ class MockSimulation(PowerSpectrum):
         average: bool, default True
             If True, then the map pixel value will be the average of the rectangular box values (i.e. the mock field is in temperature units).
             If False, then the map pixel value will be the sum of the rectangular box values (i.e. the mock field is in flux density units).
+        projection_matrix: scipy.sparse.csr_matrix, optional
+            Prebuilt box-to-sky projection matrix from
+            :meth:`~meer21cm.grid.LightconeGriddingMixin.build_box_to_sky_matrix`.
+            Defaults to the cached :attr:`box_to_sky_matrix` on curved sky.
+        beam_fft: dict, optional
+            Precomputed WCS beam FFT dictionary from
+            :func:`~meer21cm.telescope.prepare_beam_fft`.
 
         Returns
         -------
@@ -1790,11 +1882,18 @@ class MockSimulation(PowerSpectrum):
                     stacklevel=2,
                 )
             return self._propagate_mock_field_to_data_wcs(
-                field, beam=beam, average=average
+                field,
+                beam=beam,
+                average=average,
+                projection_matrix=projection_matrix,
+                beam_fft=beam_fft,
             )
         if fmt == "healpix":
             return self._propagate_mock_field_to_data_healpix(
-                field, beam=beam, average=average
+                field,
+                beam=beam,
+                average=average,
+                projection_matrix=projection_matrix,
             )
 
     def save_mock_products(
@@ -2434,6 +2533,57 @@ def generate_gaussian_field(
     return delta_x.astype(real_dtype, copy=False)
 
 
+def prepare_lognormal_kernel(box_ndim, box_len, power_spectrum, ps_has_volume=True):
+    r"""Precompute the seed-independent Gaussian kernel ``(Delta_G, sigma_sq)``
+    for lognormal field generation.
+
+    Returns
+    -------
+    delta_g : ndarray
+        Dimensionless Gaussian power spectrum on the rFFT grid.
+    sigma_sq : numpy scalar
+        Exact zero-lag variance of the underlying Gaussian field.
+    """
+    ps = np.asarray(power_spectrum)
+    real_dtype = real_dtype_from_array(ps)
+    ps = ps.astype(real_dtype, copy=True)
+    if ps_has_volume:
+        scale = np.asarray(np.prod(box_ndim) / np.prod(box_len), dtype=real_dtype)
+        ps *= scale
+    xi_delta = np.fft.irfftn(ps, axes=(0, 1, 2), s=box_ndim).real.astype(
+        real_dtype, copy=False
+    )
+    del ps
+    eps = np.asarray(1e-10, dtype=real_dtype)
+    xi_delta += np.asarray(1.0, dtype=real_dtype)
+    xi_delta += eps
+    np.log(xi_delta, out=xi_delta)
+    delta_g = np.abs(np.fft.rfftn(xi_delta))
+    del xi_delta
+    sigma_sq = np.fft.irfftn(delta_g, axes=(0, 1, 2), s=box_ndim, norm="backward")[
+        0, 0, 0
+    ].astype(real_dtype)
+    return delta_g, sigma_sq
+
+
+def generate_lognormal_field_from_kernel(
+    box_ndim, box_len, delta_g_power, sigma_sq, seed
+):
+    """Generate a lognormal field from a precomputed ``(Delta_G, sigma_sq)`` kernel."""
+    delta_g = np.asarray(delta_g_power)
+    real_dtype = real_dtype_from_array(delta_g)
+    delta_x = generate_gaussian_field(
+        box_ndim, box_len, delta_g, seed, ps_has_volume=False
+    )
+    half = np.asarray(0.5, dtype=real_dtype)
+    one = np.asarray(1.0, dtype=real_dtype)
+    sig = np.asarray(sigma_sq, dtype=real_dtype)
+    delta_x -= sig * half
+    np.exp(delta_x, out=delta_x)
+    delta_x -= one
+    return delta_x.astype(real_dtype, copy=False)
+
+
 def generate_lognormal_field(
     box_ndim, box_len, power_spectrum, seed, ps_has_volume=True
 ):
@@ -2463,37 +2613,12 @@ def generate_lognormal_field(
     delta_x: array
         The generated lognormal field.
     """
-    ps = np.asarray(power_spectrum)
-    real_dtype = real_dtype_from_array(ps)
-    ps = ps.astype(real_dtype, copy=True)
-    if ps_has_volume:
-        scale = np.asarray(np.prod(box_ndim) / np.prod(box_len), dtype=real_dtype)
-        ps *= scale
-    # Compute correlation function ξ_δ(r) via inverse FFT
-    xi_delta = np.fft.irfftn(ps, axes=(0, 1, 2), s=box_ndim).real.astype(
-        real_dtype, copy=False
+    delta_g, sigma_sq = prepare_lognormal_kernel(
+        box_ndim, box_len, power_spectrum, ps_has_volume=ps_has_volume
     )
-    # Compute Gaussian correlation function ξ_G(r) = ln(1 + ξ_δ(r))
-    eps = np.asarray(1e-10, dtype=real_dtype)
-    xi_G = np.log(np.asarray(1.0, dtype=real_dtype) + xi_delta + eps)  # Avoid log(0)
-    # Compute Gaussian power spectrum Delta_G(k)
-    Delta_G = np.abs(np.fft.rfftn(xi_G))
-    delta_x_g = generate_gaussian_field(
-        box_ndim, box_len, Delta_G, seed, ps_has_volume=False
+    return generate_lognormal_field_from_kernel(
+        box_ndim, box_len, delta_g, sigma_sq, seed
     )
-    # Apply lognormal transformation
-    # sigma_sq must be the actual variance of the generated Gaussian field g,
-    # i.e. the zero-lag value of its correlation irfftn(Delta_G).  A plain mean
-    # over the stored rfft modes over-weights the k_z=0 plane (each stored mode
-    # there represents one full mode, not two), biasing sigma_sq high and
-    # suppressing the lognormal field amplitude. ifftn back to get the true variance.
-    sigma_sq = np.fft.irfftn(Delta_G, axes=(0, 1, 2), s=box_ndim, norm="backward")[
-        0, 0, 0
-    ].astype(real_dtype)
-    half = np.asarray(0.5, dtype=real_dtype)
-    one = np.asarray(1.0, dtype=real_dtype)
-    delta_x = np.exp(delta_x_g - sigma_sq * half) - one
-    return delta_x.astype(real_dtype, copy=False)
 
 
 def generate_colored_noise(x_size, x_len, power_spectrum, seed=None):

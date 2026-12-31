@@ -1161,3 +1161,65 @@ def test_sparse_poisson_sampler_exact_equivalence():
     assert mock._sample_tracer_positions_from_density_chunk(
         np.zeros_like(density), dndz_w, z_sel, np.random.default_rng(7)
     ).shape == (0, 3)
+
+
+def test_cached_mock_matrices_beam_fft_and_lognormal_kernel():
+    """Issue #195 & Option 1 caches: exact parity across seeds and explicit kwargs."""
+    from meer21cm.mock import (
+        generate_lognormal_field,
+        generate_lognormal_field_from_kernel,
+        prepare_lognormal_kernel,
+    )
+    from meer21cm.telescope import dish_beam_sigma, prepare_beam_fft
+    from meer21cm.util import create_wcs, redshift_to_freq
+
+    nu = np.linspace(redshift_to_freq(0.75), redshift_to_freq(0.65), 6)
+    mock = MockSimulation(
+        wproj=create_wcs(ra_cr=150.0, dec_cr=-2.5, ngrid=[10, 8], resol=0.5),
+        num_pix_x=10,
+        num_pix_y=8,
+        ra_range=[147.0, 153.0],
+        dec_range=[-5.0, 0.0],
+        nu=nu,
+        sigma_beam_ch=dish_beam_sigma(13.5, nu),
+        tracer_bias_1=1.0,
+        tracer_bias_2=1.0,
+        num_discrete_source=200,
+        downres_factor_transverse=1.5,
+        downres_factor_radial=1.5,
+        seed=0,
+    )
+    mock.W_HI = np.ones((10, 8, 6), dtype=bool)
+    mock.w_HI = np.ones((10, 8, 6), dtype=float)
+    mock.get_enclosing_box()
+
+    # 1. Lognormal kernel cache persists across seeds and matches direct generator
+    f0 = mock.mock_tracer_field_1.copy()
+    assert len(mock.lognormal_kernel_cache) == 1
+    p_ref = mock.auto_power_tracer_1_model_noobs
+    dg, sig2 = prepare_lognormal_kernel(mock.box_ndim, mock.box_len, p_ref)
+    f0_direct = generate_lognormal_field(mock.box_ndim, mock.box_len, p_ref, 0)
+    f0_kern = generate_lognormal_field_from_kernel(
+        mock.box_ndim, mock.box_len, dg, sig2, 0
+    )
+    np.testing.assert_allclose(f0_kern, f0_direct, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(f0, f0_direct * mock.mock_amp_1, rtol=1e-13, atol=1e-14)
+
+    mock.seed = 1
+    assert len(mock.lognormal_kernel_cache) == 1
+    f1 = mock.mock_tracer_field_1.copy()
+    assert not np.allclose(f1, f0)
+
+    # 2. propagate_mock_field_to_data caches box_to_sky_matrix across calls & beam_fft matches
+    map_auto = mock.propagate_mock_field_to_data(f1, beam=True)
+    pmat = mock._box_to_sky_matrix
+    assert pmat is not None
+    counts = np.asarray(pmat.sum(axis=1)).reshape((10, 8, 6))
+    bfft = prepare_beam_fft(mock.beam_image, (counts > 0).astype(mock.real_dtype))
+    map_fast = mock.propagate_mock_field_to_data(
+        f1, beam=True, projection_matrix=pmat, beam_fft=bfft
+    )
+    np.testing.assert_allclose(map_fast, map_auto, rtol=1e-12, atol=1e-13)
+    # Second call reuses the exact same cached matrix object
+    _ = mock.propagate_mock_field_to_data(f0, beam=False)
+    assert mock._box_to_sky_matrix is pmat

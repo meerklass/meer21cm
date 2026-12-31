@@ -14,6 +14,7 @@ import healpy as hp
 import numpy as np
 from astropy import units
 from astropy.cosmology import Planck18
+from scipy.sparse import csr_matrix
 
 from .power_ops import fkp_count_field
 from .util import (
@@ -443,6 +444,66 @@ def project_particle_to_regular_grid(
             grid_scheme,
         )
     return mesh_mass, mesh_weights, mesh_counts
+
+
+def _build_mas_csr_matrix(
+    particle_pos,
+    box_len,
+    box_ndim,
+    grid_scheme="nnb",
+    shift=0.0,
+    dtype=np.float64,
+):
+    """Build a sparse CSR mass-assignment matrix of shape ``(n_box, n_particles)``."""
+    p = allowed_window_scheme.index(grid_scheme)
+    box_len = np.asarray(box_len, dtype=np.float64)
+    box_ndim = np.asarray(box_ndim, dtype=np.int64)
+    n_particles = int(particle_pos.shape[0])
+    n_box = int(np.prod(box_ndim))
+    if n_particles == 0:
+        return csr_matrix((n_box, 0), dtype=dtype)
+
+    box_resol = box_len / box_ndim
+    par_pos = particle_pos + shift * box_resol[None, :]
+    particle_s, indx_grid = particle_to_mesh_distance(par_pos, box_len, box_ndim)
+    indx_grid = np.array(indx_grid).T
+    shift_limit = np.floor(p / 2 + 0.5)
+    shift_mat = np.meshgrid(
+        np.arange(-shift_limit, shift_limit + 1),
+        np.arange(-shift_limit, shift_limit + 1),
+        np.arange(-shift_limit, shift_limit + 1),
+        indexing="ij",
+    )
+    shift_mat = np.array([shift_mat[i].ravel() for i in range(3)]).T
+
+    strides = np.array([box_ndim[1] * box_ndim[2], box_ndim[2], 1], dtype=np.int64)
+    rows_list = []
+    cols_list = []
+    vals_list = []
+    all_cols = np.arange(n_particles, dtype=np.int32)
+    for sh in shift_mat:
+        s_shift = particle_s + sh[None, :]
+        w_prod = np.prod(project_function(s_shift, grid_scheme), axis=1)
+        indx_shift = (indx_grid - sh[None, :]).astype(np.int64)
+        sel = (
+            (w_prod != 0)
+            & np.all(indx_shift >= 0, axis=1)
+            & np.all(indx_shift < box_ndim[None, :], axis=1)
+        )
+        if np.any(sel):
+            rows_list.append((indx_shift[sel] @ strides).astype(np.int32))
+            cols_list.append(all_cols[sel])
+            vals_list.append(w_prod[sel].astype(dtype, copy=False))
+    if not rows_list:
+        return csr_matrix((n_box, n_particles), dtype=dtype)
+    return csr_matrix(
+        (
+            np.concatenate(vals_list),
+            (np.concatenate(rows_list), np.concatenate(cols_list)),
+        ),
+        shape=(n_box, n_particles),
+        dtype=dtype,
+    )
 
 
 def rotation_matrix_to_radec0(ra, dec):
@@ -1070,7 +1131,55 @@ class LightconeGriddingMixin:
             )
         return counts_in_grids
 
-    def grid_data_to_field(self, flat_sky=None, partial_sel=None):
+    def build_sky_to_box_matrix(self, partial_sel=None, dtype=None):
+        """Build a reusable sparse CSR matrix mapping active sky pixels to the estimation box.
+
+        Parameters
+        ----------
+        partial_sel : array-like, optional
+            Optional selector over active sky pixels (matching ``grid_data_to_field``).
+        dtype : numpy dtype, optional
+            Matrix value dtype (defaults to ``self.real_dtype``).
+
+        Returns
+        -------
+        scipy.sparse.csr_matrix
+            Sparse matrix of shape ``(prod(box_ndim), n_active_particles)`` containing
+            pure mass-assignment weights for ``self.grid_scheme``.
+        """
+        if self.flat_sky:
+            raise ValueError(
+                "build_sky_to_box_matrix is only used for curved-sky boxes."
+            )
+        if self.interlace_shift != 0.0:
+            raise ValueError("build_sky_to_box_matrix requires interlace_shift == 0.0.")
+        if self.box_origin is None:
+            self.get_enclosing_box()
+        num_pix = int((self.W_HI.sum(-1) > 0).sum())
+        num_p = int(self.num_particle_per_pixel)
+        pix_coor = self.pix_coor_in_box.reshape((num_p, num_pix, self.nu.size, 3))
+        if partial_sel is not None:
+            pix_coor = pix_coor[:, partial_sel]
+        pix_coor = pix_coor.reshape((-1, 3))
+        mat_dtype = self.real_dtype if dtype is None else np.dtype(dtype)
+        return _build_mas_csr_matrix(
+            pix_coor,
+            self.box_len,
+            self.box_ndim,
+            grid_scheme=self.grid_scheme,
+            shift=0.0,
+            dtype=mat_dtype,
+        )
+
+    @property
+    @tagging("cosmo_fiducial", "nu", "box", "skymap")
+    def sky_to_box_matrix(self):
+        """Cached sparse CSR gridding matrix from :meth:`build_sky_to_box_matrix`."""
+        if getattr(self, "_sky_to_box_matrix", None) is None:
+            self._sky_to_box_matrix = self.build_sky_to_box_matrix()
+        return self._sky_to_box_matrix
+
+    def grid_data_to_field(self, flat_sky=None, partial_sel=None, gridding_matrix=None):
         """
         Grid the stored data map to a rectangular grid field.
 
@@ -1091,6 +1200,11 @@ class LightconeGriddingMixin:
         partial_sel: array, default None
             An additional selection function of the data on top of W_HI.
             Allows hacking for batch processing.
+        gridding_matrix: scipy.sparse.csr_matrix, optional
+            Optional prebuilt sparse gridding matrix from
+            :meth:`build_sky_to_box_matrix` (or :attr:`sky_to_box_matrix`).
+            When provided, performs curved-sky gridding via sparse matrix
+            multiplication without recomputing pixel coordinates or MAS weights.
         """
         if flat_sky is None:
             flat_sky = self.flat_sky
@@ -1106,6 +1220,46 @@ class LightconeGriddingMixin:
             return self.field_1, self.weights_1, (self.weights_1 > 0).astype(float)
         if self.box_origin is None:
             self.get_enclosing_box()
+        if gridding_matrix is not None:
+            real_dtype = real_dtype_from_array(self.data)
+            active = self.W_HI.sum(-1) > 0
+            data_p = self.data[active]
+            weights_p = self.w_HI[active]
+            if partial_sel is not None:
+                data_p = data_p[partial_sel]
+                weights_p = weights_p[partial_sel]
+            num_p = int(self.num_particle_per_pixel)
+            if num_p > 1:
+                data_flat = np.tile(np.asarray(data_p, dtype=real_dtype).ravel(), num_p)
+                weights_flat = np.tile(
+                    np.asarray(weights_p, dtype=real_dtype).ravel(), num_p
+                )
+            else:
+                data_flat = np.asarray(data_p, dtype=real_dtype).ravel()
+                weights_flat = np.asarray(weights_p, dtype=real_dtype).ravel()
+            box_shape = tuple(int(n) for n in self.box_ndim)
+            map_weighted_sum = (gridding_matrix @ (data_flat * weights_flat)).reshape(
+                box_shape
+            )
+            hi_weights_sum = (gridding_matrix @ weights_flat).reshape(box_shape)
+            pixel_counts_sum = np.asarray(gridding_matrix.sum(axis=1)).reshape(
+                box_shape
+            )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                hi_map_rg = np.nan_to_num(map_weighted_sum / hi_weights_sum)
+            hi_map_rg = np.asarray(hi_map_rg, dtype=real_dtype)
+            hi_weights_sum = np.asarray(hi_weights_sum, dtype=real_dtype)
+            pixel_counts_sum = np.asarray(pixel_counts_sum, dtype=real_dtype)
+            self.field_1 = hi_map_rg
+            self.weights_1 = pixel_counts_sum.astype(float)
+            self.unitless_1 = False
+            include_beam = np.array(self.include_beam)
+            include_beam[0] = True
+            self.include_beam = include_beam
+            include_sky_sampling = np.array(self.include_sky_sampling)
+            include_sky_sampling[0] = True
+            self.include_sky_sampling = include_sky_sampling
+            return hi_map_rg, hi_weights_sum, pixel_counts_sum
         num_pix = (self.W_HI.sum(-1) > 0).sum()
         all_sel = np.arange(num_pix)
         if partial_sel is None:
@@ -1841,6 +1995,123 @@ class LightconeGriddingMixin:
             map_bin *= self.W_HI
         return map_bin, count_bin
 
+    def build_box_to_sky_matrix(
+        self,
+        wproj=None,
+        num_pix_x=None,
+        num_pix_y=None,
+        dtype=np.float32,
+    ):
+        """Build a reusable sparse CSR matrix projecting box voxels to sky map pixels.
+
+        Works for both WCS ``(num_pix_x, num_pix_y, n_ch)`` and sparse HEALPix
+        ``(len(pixel_id), n_ch)`` sky maps, constructed in ``self.batch_number``
+        LOS chunks to bound peak memory.
+
+        Returns
+        -------
+        scipy.sparse.csr_matrix
+            Binary incidence matrix of shape ``(n_sky_vox, prod(box_ndim))``
+            where ``(M @ field.ravel()).reshape(sky_shape)`` sums box voxels
+            into each sky pixel/channel and ``M.sum(axis=1)`` gives voxel counts.
+        """
+        if self.box_origin is None:
+            self.get_enclosing_box()
+        fmt = self.skymap.format
+        x_vec, y_vec, z_vec_all = self.x_vec[0], self.x_vec[1], self.x_vec[2]
+        nx_b, ny_b, nz_b = (int(x_vec.size), int(y_vec.size), int(z_vec_all.size))
+        n_box = nx_b * ny_b * nz_b
+        n_ch = int(self.nu.size)
+
+        if fmt == "wcs":
+            wproj = self.wproj if wproj is None else wproj
+            num_pix_x = int(self.num_pix_x if num_pix_x is None else num_pix_x)
+            num_pix_y = int(self.num_pix_y if num_pix_y is None else num_pix_y)
+            n_sky = num_pix_x * num_pix_y * n_ch
+        elif fmt == "healpix":
+            nside = int(self.hp_nside)
+            pixel_id = np.asarray(self.pixel_id, dtype=np.int64)
+            n_out = int(pixel_id.size)
+            order = np.argsort(pixel_id, kind="mergesort")
+            pix_sorted = pixel_id[order]
+            n_sky = n_out * n_ch
+        else:
+            raise ValueError(f"Unsupported skymap format {fmt!r}")
+
+        los_batches = [
+            sel
+            for sel in np.array_split(
+                np.arange(nz_b, dtype=np.int64), self.batch_number
+            )
+            if sel.size > 0
+        ]
+        rows_list = []
+        cols_list = []
+        ij_base = np.arange(nx_b * ny_b, dtype=np.int64) * nz_b
+        for los_sel in los_batches:
+            z_vec = z_vec_all[los_sel]
+            nz_c = int(z_vec.size)
+            nxyz = nx_b * ny_b * nz_c
+            pos_xyz = np.empty((nxyz, 3), dtype=self.real_dtype)
+            pos_xyz[:, 0] = np.repeat(x_vec, ny_b * nz_c)
+            pos_xyz[:, 1] = np.tile(np.repeat(y_vec, nz_c), nx_b)
+            pos_xyz[:, 2] = np.tile(z_vec, nx_b * ny_b)
+            pos_ra, pos_dec, pos_z, _ = self.ra_dec_z_for_coord_in_box(pos_xyz)
+            del pos_xyz
+            col_chunk = (ij_base[:, None] + los_sel[None, :]).ravel()
+
+            if fmt == "wcs":
+                ix_f, iy_f = radec_to_indx(pos_ra, pos_dec, wproj, to_int=False)
+                iz_f = (redshift_to_freq(pos_z) - self.nu[0]) / self.freq_resol
+                # Match particle_to_mesh_distance(pos + 0.5) clamping + NGP (|s| <= 0.5)
+                ix = np.floor(ix_f + 0.5).astype(np.int64)
+                iy = np.floor(iy_f + 0.5).astype(np.int64)
+                iz = np.floor(iz_f + 0.5).astype(np.int64)
+                in_x = (ix_f + 0.5 >= 0.0) & (ix_f + 0.5 <= num_pix_x)
+                in_y = (iy_f + 0.5 >= 0.0) & (iy_f + 0.5 <= num_pix_y)
+                in_z = (iz_f + 0.5 >= 0.0) & (iz_f + 0.5 <= n_ch)
+                ix = np.clip(ix, 0, num_pix_x - 1)
+                iy = np.clip(iy, 0, num_pix_y - 1)
+                iz = np.clip(iz, 0, n_ch - 1)
+                sel = in_x & in_y & in_z
+                if np.any(sel):
+                    row = (ix[sel] * num_pix_y + iy[sel]) * n_ch + iz[sel]
+                    rows_list.append(row.astype(np.int32))
+                    cols_list.append(col_chunk[sel].astype(np.int32))
+            else:
+                hpix = hp.ang2pix(nside, pos_ra, pos_dec, lonlat=True).astype(np.int64)
+                ch_idx = find_ch_id(
+                    np.asarray(redshift_to_freq(pos_z), dtype=np.float64), self.nu
+                )
+                valid_ch = (ch_idx >= 0) & (ch_idx < n_ch)
+                if np.any(valid_ch):
+                    hpix_v = hpix[valid_ch]
+                    ch_v = ch_idx[valid_ch]
+                    col_v = col_chunk[valid_ch]
+                    row_s = np.searchsorted(pix_sorted, hpix_v)
+                    in_b = row_s < n_out
+                    in_s = np.zeros(hpix_v.shape, dtype=bool)
+                    in_s[in_b] = pix_sorted[row_s[in_b]] == hpix_v[in_b]
+                    if np.any(in_s):
+                        row = order[row_s[in_s]] * n_ch + ch_v[in_s]
+                        rows_list.append(row.astype(np.int32))
+                        cols_list.append(col_v[in_s].astype(np.int32))
+
+        if not rows_list:
+            return csr_matrix((n_sky, n_box), dtype=dtype)
+        rows = np.concatenate(rows_list)
+        cols = np.concatenate(cols_list)
+        vals = np.ones(rows.size, dtype=dtype)
+        return csr_matrix((vals, (rows, cols)), shape=(n_sky, n_box), dtype=dtype)
+
+    @property
+    @tagging("cosmo_fiducial", "nu", "box", "skymap")
+    def box_to_sky_matrix(self):
+        """Cached sparse CSR projection matrix from :meth:`build_box_to_sky_matrix`."""
+        if getattr(self, "_box_to_sky_matrix", None) is None:
+            self._box_to_sky_matrix = self.build_box_to_sky_matrix()
+        return self._box_to_sky_matrix
+
     def grid_field_to_sky_map(
         self,
         field,
@@ -1850,6 +2121,7 @@ class LightconeGriddingMixin:
         num_pix_x=None,
         num_pix_y=None,
         los_sel=None,
+        projection_matrix=None,
     ):
         """
         Grid a field in the rectangular box onto the sky.
@@ -1889,6 +2161,11 @@ class LightconeGriddingMixin:
             output still uses the full LOS map axis (``self.nu.size``), so multiple
             chunked calls can be merged by accumulating mass/count outputs.
 
+        projection_matrix: scipy.sparse.csr_matrix, optional.
+            Prebuilt box-to-sky sparse matrix from :meth:`build_box_to_sky_matrix`
+            (or :attr:`box_to_sky_matrix`). When provided, projects ``field`` via
+            sparse matrix multiplication.
+
         Returns
         -------
         map_bin: array.
@@ -1898,6 +2175,34 @@ class LightconeGriddingMixin:
 
         """
         fmt = self.skymap.format
+        if projection_matrix is not None:
+            if los_sel is not None:
+                raise ValueError("los_sel cannot be combined with projection_matrix.")
+            if fmt == "wcs":
+                nx = int(self.num_pix_x if num_pix_x is None else num_pix_x)
+                ny = int(self.num_pix_y if num_pix_y is None else num_pix_y)
+                sky_shape = (nx, ny, int(self.nu.size))
+            else:
+                sky_shape = (int(len(self.pixel_id)), int(self.nu.size))
+            field_arr = np.asarray(field)
+            out_dtype = real_dtype_from_array(field_arr)
+            map_sum = (
+                projection_matrix @ np.asarray(field_arr, dtype=out_dtype).ravel()
+            ).reshape(sky_shape)
+            count_bin = (
+                np.asarray(projection_matrix.sum(axis=1), dtype=out_dtype)
+                .ravel()
+                .reshape(sky_shape)
+            )
+            if average:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    map_bin = np.where(count_bin > 0, map_sum / count_bin, 0.0)
+            else:
+                map_bin = map_sum
+            map_bin = np.asarray(map_bin, dtype=out_dtype)
+            if mask:
+                map_bin = map_bin * self.W_HI
+            return map_bin, count_bin
         if fmt == "wcs":
             return self._grid_field_to_sky_map_wcs(
                 field,

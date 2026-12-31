@@ -2285,3 +2285,97 @@ def test_radial_transfer_validation_errors_and_keyerror_attr():
     # run_radial_tf_calculation invalid type directly
     with pytest.raises(ValueError, match="type must be"):
         run_radial_tf_calculation({}, chi_u, dchi_u, kpar_edges, type="invalid")
+
+
+def test_run_tf_calculation_with_optional_cached_matrices():
+    """Optional cached matrices in run_tf_calculation_cross/auto match uncached outputs."""
+    from meer21cm.mock import prepare_lognormal_kernel
+    from meer21cm.telescope import dish_beam_sigma, prepare_beam_fft
+    from meer21cm.util import create_wcs, redshift_to_freq
+
+    nu = np.linspace(redshift_to_freq(0.75), redshift_to_freq(0.65), 8)
+    ps = MockSimulation(
+        wproj=create_wcs(ra_cr=150.0, dec_cr=-2.5, ngrid=[10, 8], resol=0.5),
+        num_pix_x=10,
+        num_pix_y=8,
+        ra_range=[147.0, 153.0],
+        dec_range=[-5.0, 0.0],
+        nu=nu,
+        sigma_beam_ch=dish_beam_sigma(13.5, nu),
+        tracer_bias_1=1.0,
+        tracer_bias_2=1.0,
+        num_discrete_source=200,
+        downres_factor_transverse=2.0,
+        downres_factor_radial=2.0,
+        grid_scheme="cic",
+        k1dbins=np.linspace(0.02, 0.2, 5),
+        seed=0,
+    )
+    ps.W_HI = np.ones((10, 8, 8), dtype=bool)
+    ps.w_HI = np.ones((10, 8, 8), dtype=float)
+    ps.trim_map_to_range()
+    ps.get_enclosing_box()
+    gmat = ps.sky_to_box_matrix
+
+    # Build matching simulation-box matrices once
+    sim_ref = MockSimulation(
+        wproj=ps.wproj,
+        num_pix_x=10,
+        num_pix_y=8,
+        ra_range=ps.ra_range,
+        dec_range=ps.dec_range,
+        nu=nu,
+        sigma_beam_ch=ps.sigma_beam_ch,
+        tracer_bias_1=1.0,
+        tracer_bias_2=1.0,
+        num_discrete_source=200,
+        downres_factor_transverse=1.0,
+        downres_factor_radial=1.0,
+        grid_scheme="cic",
+    )
+    sim_ref.W_HI = np.ones((10, 8, 8), dtype=bool)
+    sim_ref.w_HI = np.ones((10, 8, 8), dtype=float)
+    sim_ref.get_enclosing_box()
+    pmat = sim_ref.box_to_sky_matrix
+    counts = np.asarray(pmat.sum(axis=1)).reshape((10, 8, 8))
+    bfft = prepare_beam_fft(sim_ref.beam_image, (counts > 0).astype(sim_ref.real_dtype))
+    lker = prepare_lognormal_kernel(
+        sim_ref.box_ndim, sim_ref.box_len, sim_ref.auto_power_tracer_1_model_noobs
+    )
+
+    ps.data = np.random.default_rng(3).normal(size=(10, 8, 8)) * ps.W_HI
+    ps.field_1 = np.zeros(ps.box_ndim)
+    ps.weights_grid_1 = np.ones(ps.box_ndim)
+    ps.field_2 = np.zeros(ps.box_ndim)
+    ps.weights_grid_2 = np.ones(ps.box_ndim)
+
+    tf = TransferFunction(
+        ps,
+        N_fg=2,
+        upres_transverse=1.0,
+        upres_radial=1.0,
+        uncleaned_data=ps.data,
+        pca_map_weights=ps.W_HI.astype(float),
+        unmask_during_mock=True,
+    )
+    arg_c = tf.get_arg_list_for_parallel_cross([5], return_power_1d=True)[0]
+    ref_c = run_tf_calculation_cross(*arg_c)
+    fast_c = run_tf_calculation_cross(
+        *arg_c,
+        projection_matrix=pmat,
+        gridding_matrix=gmat,
+        beam_fft=bfft,
+        lognormal_kernel=lker,
+    )
+    np.testing.assert_allclose(fast_c[0], ref_c[0], rtol=1e-10, atol=1e-12)
+
+    arg_a = tf.get_arg_list_for_parallel_auto([5], return_power_1d=True)[0]
+    ref_a = run_tf_calculation_auto(*arg_a)
+    fast_a = run_tf_calculation_auto(
+        *arg_a,
+        projection_matrix=pmat,
+        gridding_matrix=gmat,
+        beam_fft=bfft,
+        lognormal_kernel=lker,
+    )
+    np.testing.assert_allclose(fast_a[0], ref_a[0], rtol=1e-10, atol=1e-12)

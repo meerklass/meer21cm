@@ -333,6 +333,8 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
             "_flat_sky",
             "_box_origin",
             "_box_voxel_redshift",
+            "_sky_to_box_matrix",
+            "_box_to_sky_matrix",
         ]
         for attr in init_attr:
             setattr(self, attr, None)
@@ -543,6 +545,8 @@ class PowerSpectrum(LightconeGriddingMixin, FieldPowerSpectrum, ModelPowerSpectr
     @grid_scheme.setter
     def grid_scheme(self, value):
         self._grid_scheme = value
+        if hasattr(self, "_sky_to_box_matrix"):
+            self._sky_to_box_matrix = None
         for dep_name in ("tracer_1_dep_attr", "tracer_2_dep_attr"):
             if dep_name in dir(self):
                 dep_attr = getattr(self, dep_name)

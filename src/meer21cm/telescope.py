@@ -1,6 +1,7 @@
 import numpy as np
 from .util import get_wcs_coor, get_ang_between_coord, freq_to_redshift, tagging
 from astropy import units, constants
+from scipy.fft import next_fast_len
 from scipy.signal import convolve
 from astropy.cosmology import Planck18
 import healpy as hp
@@ -67,6 +68,67 @@ default_wproj = {
 }
 
 
+def prepare_beam_fft(
+    kernel,
+    weights,
+    kernel_renorm=True,
+    los_axis=-1,
+    dtype=None,
+):
+    """Precompute batched 2D FFT beam convolution arrays for reuse across seeds.
+
+    Returns a plain dictionary that can be passed as ``beam_fft=...`` to
+    :func:`weighted_convolution` or
+    :meth:`~meer21cm.mock.MockSimulation.propagate_mock_field_to_data`.
+    """
+    if los_axis < 0:
+        los_axis += 3
+    axes = [0, 1, 2]
+    axes.remove(los_axis)
+    axes.append(los_axis)
+    inv_axes = tuple(int(i) for i in np.argsort(axes))
+
+    w_arr = np.asarray(weights)
+    k_arr = np.asarray(kernel)
+    work_dtype = (
+        np.result_type(w_arr.dtype, k_arr.dtype, np.float32)
+        if dtype is None
+        else np.dtype(dtype)
+    )
+    weights_t = np.asarray(np.transpose(w_arr, axes=axes), dtype=work_dtype)
+    kernel_t = np.array(np.transpose(k_arr, axes=axes), dtype=work_dtype, copy=True)
+    if kernel_renorm:
+        k_sum = kernel_t.sum(axis=(0, 1), keepdims=True)
+        kernel_t = np.divide(
+            kernel_t, k_sum, out=np.zeros_like(kernel_t), where=k_sum != 0
+        )
+
+    nx, ny, _ = weights_t.shape
+    kx, ky, _ = kernel_t.shape
+    pad_h = next_fast_len(nx + kx - 1)
+    pad_w = next_fast_len(ny + ky - 1)
+    sx, sy = (kx - 1) // 2, (ky - 1) // 2
+
+    kernel_fft = np.fft.rfft2(kernel_t, s=(pad_h, pad_w), axes=(0, 1))
+    w_fft = np.fft.rfft2(weights_t, s=(pad_h, pad_w), axes=(0, 1))
+    weight_renorm = np.fft.irfft2(w_fft * kernel_fft, s=(pad_h, pad_w), axes=(0, 1))[
+        sx : sx + nx, sy : sy + ny, :
+    ].astype(work_dtype, copy=False)
+    weight_renorm[weight_renorm <= 0] = np.inf
+
+    return {
+        "kernel_fft": kernel_fft,
+        "kernel_t": kernel_t,
+        "weights_t": weights_t,
+        "weight_renorm": weight_renorm,
+        "pad_shape": (pad_h, pad_w),
+        "crop": (sx, sy, nx, ny),
+        "axes": tuple(axes),
+        "inv_axes": inv_axes,
+        "dtype": work_dtype,
+    }
+
+
 def weighted_convolution(
     signal,
     kernel,
@@ -74,6 +136,7 @@ def weighted_convolution(
     kernel_renorm=True,
     los_axis=-1,
     return_weights=True,
+    beam_fft=None,
 ):
     r"""
     Perform weighted convolution of signal. The weighted convolution of the signal is defined as
@@ -93,10 +156,10 @@ def weighted_convolution(
     ----------
         signal: float.
             The input signal to be convolved
-        kernel: float.
-            The convolution kernel
-        weights: float.
-            The weights for the signal
+        kernel: float or None.
+            The convolution kernel (ignored when ``beam_fft`` is provided).
+        weights: float or None.
+            The weights for the signal (ignored when ``beam_fft`` is provided).
         kernel_renorm: boolean, default True.
             Whether to renormalise the kernel so that the sum of the kernel is one.
             Should be set to ``True`` for temperature and ``False`` for flux density.
@@ -104,6 +167,8 @@ def weighted_convolution(
             which axis is the los.
         return_weights: boolean, default True.
             If False, skip computing convolved weights and return ``(conv_signal, None)``.
+        beam_fft: dict, optional.
+            Precomputed FFT cache from :func:`prepare_beam_fft`.
 
 
     Returns
@@ -113,6 +178,47 @@ def weighted_convolution(
         conv_weights: float or None.
             The convolved weights, or ``None`` when ``return_weights=False``.
     """
+    if beam_fft is not None:
+        axes = beam_fft["axes"]
+        inv_axes = beam_fft["inv_axes"]
+        pad_shape = beam_fft["pad_shape"]
+        sx, sy, nx, ny = beam_fft["crop"]
+        work_dtype = beam_fft["dtype"]
+        sig_t = (
+            np.asarray(np.transpose(signal, axes=axes), dtype=work_dtype)
+            * beam_fft["weights_t"]
+        )
+        conv_full = np.fft.irfft2(
+            np.fft.rfft2(sig_t, s=pad_shape, axes=(0, 1)) * beam_fft["kernel_fft"],
+            s=pad_shape,
+            axes=(0, 1),
+        )
+        conv_sig = (
+            conv_full[sx : sx + nx, sy : sy + ny, :] / beam_fft["weight_renorm"]
+        ).astype(work_dtype, copy=False)
+        conv_sig = np.transpose(conv_sig, axes=inv_axes)
+        if not return_weights:
+            return conv_sig, None
+        conv_w = beam_fft.get("conv_weights")
+        if conv_w is None:
+            ksq = beam_fft["kernel_t"] ** 2
+            ksq_sum = ksq.sum(axis=(0, 1), keepdims=True)
+            ksq = np.divide(ksq, ksq_sum, out=np.zeros_like(ksq), where=ksq_sum != 0)
+            ksq_fft = np.fft.rfft2(ksq, s=pad_shape, axes=(0, 1))
+            w_fft = np.fft.rfft2(beam_fft["weights_t"], s=pad_shape, axes=(0, 1))
+            cvar = (
+                np.fft.irfft2(w_fft * ksq_fft, s=pad_shape, axes=(0, 1))[
+                    sx : sx + nx, sy : sy + ny, :
+                ]
+                / beam_fft["weight_renorm"] ** 2
+            )
+            cvar[cvar <= 0] = np.inf
+            conv_w = np.transpose(
+                (1.0 / cvar).astype(work_dtype, copy=False), axes=inv_axes
+            )
+            beam_fft["conv_weights"] = conv_w
+        return conv_sig, conv_w
+
     if los_axis < 0:
         los_axis += 3
     # make sure los is the last axis

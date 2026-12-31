@@ -347,3 +347,91 @@ def test_shot_noise_correction_from_gridding(window):
 def test_random_radec_in_healpix_pixels_raise_error():
     with pytest.raises(ValueError, match="hp_nside must be a power of 2, got 1023"):
         _random_radec_in_healpix_pixels(1023, 0, 42)
+
+
+@pytest.mark.parametrize("scheme", ["nnb", "cic", "tsc"])
+def test_sky_to_box_matrix_matches_direct_gridding(scheme):
+    """Cached CSR gridding matrix matches direct grid_data_to_field to machine precision."""
+    from scipy.sparse import issparse
+    from meer21cm.util import create_wcs, redshift_to_freq
+
+    nu = np.linspace(redshift_to_freq(0.75), redshift_to_freq(0.65), 8)
+    ps = PowerSpectrum(
+        wproj=create_wcs(ra_cr=150.0, dec_cr=-2.5, ngrid=[10, 8], resol=0.5),
+        num_pix_x=10,
+        num_pix_y=8,
+        ra_range=[147.0, 153.0],
+        dec_range=[-5.0, 0.0],
+        nu=nu,
+        grid_scheme=scheme,
+        downres_factor_transverse=2.0,
+        downres_factor_radial=2.0,
+    )
+    rng = np.random.default_rng(7)
+    ps.data = rng.normal(size=(10, 8, 8))
+    ps.w_HI = rng.uniform(0.5, 1.5, size=(10, 8, 8))
+    ps.W_HI = np.ones((10, 8, 8), dtype=bool)
+    ps.get_enclosing_box()
+
+    gmat = ps.sky_to_box_matrix
+    assert issparse(gmat)
+    ref_f, ref_w, ref_c = ps.grid_data_to_field()
+    mat_f, mat_w, mat_c = ps.grid_data_to_field(gridding_matrix=gmat)
+    np.testing.assert_allclose(mat_f, ref_f, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(mat_w, ref_w, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(mat_c, ref_c, rtol=1e-13, atol=1e-14)
+
+    # Changing grid_scheme invalidates cached matrix
+    ps.grid_scheme = "pcs" if scheme != "pcs" else "nnb"
+    assert ps._sky_to_box_matrix is None
+
+
+@pytest.mark.parametrize("sky_fmt", ["wcs", "healpix"])
+def test_box_to_sky_matrix_matches_direct_projection(sky_fmt):
+    """Issue #195: sparse CSR box_to_sky_matrix matches grid_field_to_sky_map (WCS & HEALPix)."""
+    from scipy.sparse import issparse
+    import healpy as hp
+    from meer21cm.util import create_wcs, redshift_to_freq
+
+    nu = np.linspace(redshift_to_freq(0.75), redshift_to_freq(0.65), 6)
+    if sky_fmt == "wcs":
+        ps = PowerSpectrum(
+            wproj=create_wcs(ra_cr=150.0, dec_cr=-2.5, ngrid=[10, 8], resol=0.5),
+            num_pix_x=10,
+            num_pix_y=8,
+            ra_range=[147.0, 153.0],
+            dec_range=[-5.0, 0.0],
+            nu=nu,
+            downres_factor_transverse=1.5,
+            downres_factor_radial=1.5,
+        )
+        ps.W_HI = np.ones((10, 8, 6), dtype=bool)
+        ps.w_HI = np.ones((10, 8, 6), dtype=float)
+    else:
+        nside = 16
+        vec = hp.ang2vec(150.0, -2.5, lonlat=True)
+        pix = np.sort(hp.query_disc(nside, vec, np.deg2rad(10.0)))
+        ps = PowerSpectrum(
+            hp_nside=nside,
+            pixel_id=pix,
+            ra_range=[142.0, 158.0],
+            dec_range=[-10.0, 5.0],
+            nu=nu,
+            downres_factor_transverse=1.5,
+            downres_factor_radial=1.5,
+        )
+        ps.W_HI = np.ones((ps.pixel_id.size, 6), dtype=bool)
+        ps.w_HI = np.ones((ps.pixel_id.size, 6), dtype=float)
+    ps.get_enclosing_box()
+    rng = np.random.default_rng(13)
+    field = rng.normal(size=tuple(ps.box_ndim))
+
+    pmat = ps.box_to_sky_matrix
+    assert issparse(pmat)
+    for avg in (True, False):
+        ref_m, ref_c = ps.grid_field_to_sky_map(field, average=avg, mask=False)
+        mat_m, mat_c = ps.grid_field_to_sky_map(
+            field, average=avg, mask=False, projection_matrix=pmat
+        )
+        np.testing.assert_allclose(mat_m, ref_m, rtol=1e-13, atol=1e-14)
+        np.testing.assert_allclose(mat_c, ref_c, rtol=1e-13, atol=1e-14)

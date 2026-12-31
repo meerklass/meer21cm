@@ -213,3 +213,34 @@ def test_even_grid_wcs_beam_centering_and_weighted_convolution():
         np.testing.assert_allclose(
             np.moveaxis(w_ax0, 0, -1), out_w, rtol=1e-13, atol=1e-15
         )
+
+
+def test_prepare_beam_fft_matches_weighted_convolution():
+    """Precomputed beam_fft dict reproduces weighted_convolution to machine precision."""
+    from meer21cm.telescope import prepare_beam_fft
+    from meer21cm.util import create_wcs
+
+    rng = np.random.default_rng(11)
+    nx, ny, nch = 12, 10, 4
+    wproj = create_wcs(150.0, -2.5, [nx, ny], 0.5)
+    beam = np.stack(
+        [
+            isotropic_beam_profile(nx, ny, wproj, gaussian_beam(0.6 + 0.1 * i))
+            for i in range(nch)
+        ],
+        axis=-1,
+    )
+    sig = rng.normal(size=(nx, ny, nch))
+    w = (rng.uniform(size=(nx, ny, nch)) > 0.15).astype(float)
+
+    ref_s, ref_w = weighted_convolution(sig, beam, w)
+    bfft = prepare_beam_fft(beam, w)
+    fft_s, fft_w = weighted_convolution(sig, None, None, beam_fft=bfft)
+    np.testing.assert_allclose(fft_s, ref_s, rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(fft_w, ref_w, rtol=1e-12, atol=1e-13)
+
+    fft_s2, none_w = weighted_convolution(
+        sig, None, None, return_weights=False, beam_fft=bfft
+    )
+    assert none_w is None
+    np.testing.assert_allclose(fft_s2, ref_s, rtol=1e-12, atol=1e-13)
