@@ -73,6 +73,7 @@ def weighted_convolution(
     weights,
     kernel_renorm=True,
     los_axis=-1,
+    return_weights=True,
 ):
     r"""
     Perform weighted convolution of signal. The weighted convolution of the signal is defined as
@@ -81,7 +82,7 @@ def weighted_convolution(
         \tilde{s} = [(s \cdot w) * b]/[w * b],
 
     where :math:`s` is the signal, :math:`w` is the weight,
-    :math:`b` is the convolution kernel and :math:`w` denotes convolution.
+    :math:`b` is the convolution kernel and :math:`*` denotes convolution.
 
     The convolution also creates new weights for the output signal so that
 
@@ -101,14 +102,16 @@ def weighted_convolution(
             Should be set to ``True`` for temperature and ``False`` for flux density.
         los_axis: int, default -1.
             which axis is the los.
+        return_weights: boolean, default True.
+            If False, skip computing convolved weights and return ``(conv_signal, None)``.
 
 
     Returns
     -------
         conv_signal: float.
             The convolved signal.
-        conv_weights: float.
-            The convolved weights.
+        conv_weights: float or None.
+            The convolved weights, or ``None`` when ``return_weights=False``.
     """
     if los_axis < 0:
         los_axis += 3
@@ -118,15 +121,17 @@ def weighted_convolution(
     axes = axes + [
         los_axis,
     ]
+    inv_axes = tuple(int(i) for i in np.argsort(axes))
     signal = np.transpose(signal * weights, axes=axes)
-    kernel = np.transpose(kernel, axes=axes)
+    kernel = np.transpose(kernel, axes=axes).copy()
     weights = np.transpose(weights, axes=axes)
     if kernel_renorm:
         kernel /= kernel.sum(axis=(0, 1))[None, None, :]
-    kernel_square = kernel**2
-    kernel_square /= kernel_square.sum(axis=(0, 1))[None, None, :]
+    if return_weights:
+        kernel_square = kernel**2
+        kernel_square /= kernel_square.sum(axis=(0, 1))[None, None, :]
+        conv_variance = np.zeros_like(signal)
     conv_signal = np.zeros_like(signal)
-    conv_variance = np.zeros_like(signal)
     for ch_i in range(signal.shape[-1]):
         weight_renorm = convolve(
             weights[:, :, ch_i],
@@ -142,18 +147,21 @@ def weighted_convolution(
             )
             / weight_renorm
         )
-        conv_variance[:, :, ch_i] = (
-            convolve(
-                weights[:, :, ch_i],
-                kernel_square[:, :, ch_i],
-                mode="same",
+        if return_weights:
+            conv_variance[:, :, ch_i] = (
+                convolve(
+                    weights[:, :, ch_i],
+                    kernel_square[:, :, ch_i],
+                    mode="same",
+                )
+                / weight_renorm**2
             )
-            / weight_renorm**2
-        )
+    conv_signal = np.transpose(conv_signal, axes=inv_axes)
+    if not return_weights:
+        return conv_signal, None
     conv_variance[conv_variance == 0] = np.inf
     conv_weights = 1 / conv_variance
-    conv_weights = np.transpose(conv_weights, axes=axes)
-    conv_signal = np.transpose(conv_signal, axes=axes)
+    conv_weights = np.transpose(conv_weights, axes=inv_axes)
     return conv_signal, conv_weights
 
 
@@ -161,7 +169,8 @@ def get_beam_xy(wproj, xdim, ydim):
     """
     Get the x and y angular coordinates of the given wcs.
     """
-    x_cen, y_cen = xdim // 2, ydim // 2
+    # Match scipy.signal.convolve(..., mode='same') zero-lag index for even & odd sizes
+    x_cen, y_cen = (xdim - 1) // 2, (ydim - 1) // 2
     ra_cen, dec_cen = get_wcs_coor(
         wproj,
         x_cen,
@@ -294,7 +303,8 @@ def isotropic_beam_profile(
     """
     xx, yy = np.meshgrid(np.arange(xdim), np.arange(ydim), indexing="ij")
     ra, dec = get_wcs_coor(wproj, xx, yy)
-    ra_cen, dec_cen = get_wcs_coor(wproj, xdim // 2, ydim // 2)
+    # Match scipy.signal.convolve(..., mode='same') zero-lag index for even & odd sizes
+    ra_cen, dec_cen = get_wcs_coor(wproj, (xdim - 1) // 2, (ydim - 1) // 2)
     ang_dist = (
         (get_ang_between_coord(ra, dec, ra_cen, dec_cen) * units.deg).to(ang_unit).value
     )

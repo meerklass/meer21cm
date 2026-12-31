@@ -220,11 +220,14 @@ class SamplerBase:
     @property
     def percival_factor(self) -> float:
         r"""
-        The Percival factor.
-        The Percival correction is given by [1]_ :
+        The Percival factor :math:`m_1` [1]_ that rescales the parameter
+        covariance (equivalently dividing the inverse data covariance by
+        :math:`m_1`):
 
         .. math::
-            \hat{\Sigma^{-1}} = \frac{1 + B(N_d - N_p)}{1 + A + B(N_p + 1)} \Sigma^{-1}
+            m_1 = \frac{1 + B(N_d - N_p)}{1 + A + B(N_p + 1)},
+            \qquad
+            \hat{\Sigma}^{-1} = \frac{f_{\rm Hartlap}}{m_1}\,\Sigma^{-1}
 
         .. math::
             A = \frac{2}{(N_m - N_d - 1) (N_m - N_d - 4)}
@@ -258,8 +261,8 @@ class SamplerBase:
         if self._inverse_covariance is None:
             self._inverse_covariance = np.linalg.inv(self.data_covariance)
             self._inverse_covariance = (
-                self.hartlap_factor * self.percival_factor * self._inverse_covariance
-            )
+                self.hartlap_factor / self.percival_factor
+            ) * self._inverse_covariance
         return self._inverse_covariance
 
     @property

@@ -557,3 +557,21 @@ def test_sampler_compiled_equivalence_and_fallback(tmp_path):
             observables=["hi-auto", "cross", "gg-auto"],
             ells=(),
         )
+
+
+def test_percival_factor_divides_inverse_covariance():
+    """Percival et al. (2014) Eq. 18 inflates parameter covariance (divides C^-1 by m_1)."""
+    cov = np.eye(10) * 2.0
+    sb = SamplerBase(
+        ps_dict={},
+        data_vector=np.ones(10),
+        data_covariance=cov,
+        params_name=["a", "b"],
+        params_prior=[("uniform", 0.0, 1.0), ("uniform", 0.0, 1.0)],
+        do_hartlap_correction=True,
+        do_percival_correction=True,
+        num_mocks=50,
+    )
+    assert sb.percival_factor > 1.0
+    expected = (sb.hartlap_factor / sb.percival_factor) * np.linalg.inv(cov)
+    np.testing.assert_allclose(sb.inverse_covariance, expected, rtol=1e-14)

@@ -1182,17 +1182,20 @@ class LightconeGriddingMixin:
             particle_weights=weights_particle,
             compensate=False,  # compensate should be at model level
         )
-        hi_map_rg2, _, _ = project_particle_to_regular_grid(
-            pix_coor_in_box,
-            self.box_len,
-            self.box_ndim,
-            grid_scheme=self.grid_scheme,
-            particle_mass=data_particle,
-            particle_weights=weights_particle,
-            compensate=False,  # compensate should be at model level
-            shift=self.interlace_shift,
-        )
-        hi_map_rg = interlace_two_fields(hi_map_rg, hi_map_rg2, self.interlace_shift)
+        if self.interlace_shift != 0.0:
+            hi_map_rg2, _, _ = project_particle_to_regular_grid(
+                pix_coor_in_box,
+                self.box_len,
+                self.box_ndim,
+                grid_scheme=self.grid_scheme,
+                particle_mass=data_particle,
+                particle_weights=weights_particle,
+                compensate=False,  # compensate should be at model level
+                shift=self.interlace_shift,
+            )
+            hi_map_rg = interlace_two_fields(
+                hi_map_rg, hi_map_rg2, self.interlace_shift
+            )
         hi_map_rg = np.asarray(hi_map_rg, dtype=real_dtype)
         hi_weights_rg = np.asarray(hi_weights_rg, dtype=real_dtype)
         return hi_map_rg, hi_weights_rg, pixel_counts_hi_rg
@@ -1645,17 +1648,20 @@ class LightconeGriddingMixin:
             compensate=False,  # compensate should be at model level
             average=False,
         )
-        gal_map_rg2, _, _ = project_particle_to_regular_grid(
-            gal_pos_i,
-            self.box_len,
-            self.box_ndim,
-            grid_scheme=self.grid_scheme,
-            particle_mass=mass,
-            compensate=False,  # compensate should be at model level
-            average=False,
-            shift=self.interlace_shift,
-        )
-        gal_map_rg = interlace_two_fields(gal_map_rg, gal_map_rg2, self.interlace_shift)
+        if self.interlace_shift != 0.0:
+            gal_map_rg2, _, _ = project_particle_to_regular_grid(
+                gal_pos_i,
+                self.box_len,
+                self.box_ndim,
+                grid_scheme=self.grid_scheme,
+                particle_mass=mass,
+                compensate=False,  # compensate should be at model level
+                average=False,
+                shift=self.interlace_shift,
+            )
+            gal_map_rg = interlace_two_fields(
+                gal_map_rg, gal_map_rg2, self.interlace_shift
+            )
         real_dtype = self.real_dtype
         gal_map_rg = np.asarray(gal_map_rg, dtype=real_dtype)
         gal_weights_rg = np.asarray(gal_weights_rg, dtype=real_dtype)

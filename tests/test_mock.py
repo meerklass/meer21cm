@@ -1120,3 +1120,44 @@ def test_rsd_from_field_nonlinear_high_bias_no_amplitude_blowup():
     )
     assert mock._mock_tracer_position_in_box.shape == (0, 3)
     assert mock.last_negative_density_info["scale"] == 1.0
+
+
+def test_sparse_poisson_sampler_exact_equivalence():
+    """Sparse nonzero Poisson lookup matches dense meshgrid bit-for-bit."""
+    from meer21cm.util import create_wcs, redshift_to_freq
+
+    nu = np.linspace(redshift_to_freq(0.75), redshift_to_freq(0.65), 8)
+    mock = MockSimulation(
+        wproj=create_wcs(ra_cr=150.0, dec_cr=-2.5, ngrid=[10, 8], resol=0.5),
+        num_pix_x=10,
+        num_pix_y=8,
+        ra_range=[147.0, 153.0],
+        dec_range=[-5.0, 0.0],
+        nu=nu,
+        num_discrete_source=250,
+        downres_factor_transverse=2.0,
+        downres_factor_radial=2.0,
+        seed=42,
+    )
+    mock.get_enclosing_box()
+    z_sel = np.arange(mock.box_ndim[2])
+    density = np.full(tuple(mock.box_ndim), 0.25, dtype=np.float64)
+    dndz_w = np.ones_like(density)
+
+    rng_ref = np.random.default_rng(123)
+    n_ref = rng_ref.poisson(density * dndz_w)
+    x_chunk = np.meshgrid(
+        mock.x_vec[0], mock.x_vec[1], mock.x_vec[2][z_sel], indexing="ij"
+    )
+    pos_ref = np.array([x.flatten() for x in x_chunk]).T.repeat(n_ref.flatten(), axis=0)
+    pos_ref += (
+        rng_ref.uniform(-0.5, 0.5, size=(pos_ref.shape[0], 3)) * mock.box_resol[None, :]
+    )
+
+    pos_sparse = mock._sample_tracer_positions_from_density_chunk(
+        density, dndz_w, z_sel, np.random.default_rng(123)
+    )
+    np.testing.assert_array_equal(pos_sparse, pos_ref)
+    assert mock._sample_tracer_positions_from_density_chunk(
+        np.zeros_like(density), dndz_w, z_sel, np.random.default_rng(7)
+    ).shape == (0, 3)

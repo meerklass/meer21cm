@@ -438,6 +438,7 @@ class MockSimulation(PowerSpectrum):
                 map_data[..., ch_sel],
                 beam_chunk,
                 (map_counts[..., ch_sel] > 0).astype(float),
+                return_weights=False,
             )
             map_out[..., ch_sel] = map_i
         return map_out
@@ -474,13 +475,19 @@ class MockSimulation(PowerSpectrum):
         """
         weighted_density = density_chunk * dndz_prob_chunk
         n_per_cell = rng.poisson(weighted_density)
-        x_chunk = np.meshgrid(
-            self.x_vec[0], self.x_vec[1], self.x_vec[2][z_sel], indexing="ij"
+        del weighted_density
+        nz_i, nz_j, nz_k = np.nonzero(n_per_cell)
+        if nz_i.size == 0:
+            return np.zeros((0, len(self.box_ndim)), dtype=self.x_vec[0].dtype)
+        counts_nz = n_per_cell[nz_i, nz_j, nz_k]
+        del n_per_cell
+        tracer_positions = np.column_stack(
+            (
+                np.repeat(self.x_vec[0][nz_i], counts_nz),
+                np.repeat(self.x_vec[1][nz_j], counts_nz),
+                np.repeat(self.x_vec[2][z_sel][nz_k], counts_nz),
+            )
         )
-        tracer_positions = np.array([x.flatten() for x in x_chunk]).T
-        tracer_positions = tracer_positions.repeat(n_per_cell.flatten(), axis=0)
-        if tracer_positions.size == 0:
-            return tracer_positions
         tracer_positions += (
             rng.uniform(-0.5, 0.5, size=(tracer_positions.shape[0], len(self.box_ndim)))
             * self.box_resol[None, :]
@@ -2412,15 +2419,18 @@ def generate_gaussian_field(
     rng = np.random.default_rng(seed)
     noise_real = rng.normal(0, 1, box_ndim).astype(real_dtype, copy=False)
     noise_k = np.fft.rfftn(noise_real)
+    del noise_real
     ps = ps.astype(real_dtype, copy=True)
     if ps_has_volume:
         scale = np.asarray(np.prod(box_ndim) / np.prod(box_len), dtype=real_dtype)
         ps *= scale
-    scaling = np.sqrt(ps)
-    delta_k = noise_k * scaling
+    np.sqrt(ps, out=ps)
+    noise_k *= ps
+    del ps
 
     # Inverse FFT to get real-valued Gaussian field
-    delta_x = np.fft.irfftn(delta_k, axes=range(len(box_ndim)), s=box_ndim)
+    delta_x = np.fft.irfftn(noise_k, axes=range(len(box_ndim)), s=box_ndim)
+    del noise_k
     return delta_x.astype(real_dtype, copy=False)
 
 

@@ -171,3 +171,45 @@ def test_healpix_beam_window():
             nside_out=64,
             pixel_id_out=[0, 1],
         )
+
+
+def test_even_grid_wcs_beam_centering_and_weighted_convolution():
+    """Issue #213: even WCS grids preserve point-source peak with zero 1-pixel shift."""
+    from meer21cm.util import create_wcs
+
+    for nx, ny in [(12, 10), (11, 9)]:
+        wproj = create_wcs(150.0, -2.5, [nx, ny], 0.5)
+        beam = isotropic_beam_profile(nx, ny, wproj, gaussian_beam(0.8))
+        peak = np.unravel_index(np.argmax(beam), beam.shape)
+        assert peak == ((nx - 1) // 2, (ny - 1) // 2)
+
+        sig = np.zeros((nx, ny, 2))
+        sig[nx // 2, ny // 2, :] = 1.0
+        kern = np.repeat(beam[:, :, None], 2, axis=2)
+        kern_orig = kern.copy()
+        w = np.ones_like(sig)
+        out, out_w = weighted_convolution(sig, kern, w)
+        assert np.unravel_index(np.argmax(out[:, :, 0]), (nx, ny)) == (
+            nx // 2,
+            ny // 2,
+        )
+        np.testing.assert_array_equal(kern, kern_orig)
+        assert out_w is not None
+
+        out_nw, none_w = weighted_convolution(sig, kern, w, return_weights=False)
+        assert none_w is None
+        np.testing.assert_allclose(out_nw, out, rtol=1e-13, atol=1e-15)
+
+        # Non-default los_axis preserves shape and values
+        out_ax0, w_ax0 = weighted_convolution(
+            np.moveaxis(sig, -1, 0),
+            np.moveaxis(kern, -1, 0),
+            np.moveaxis(w, -1, 0),
+            los_axis=0,
+        )
+        np.testing.assert_allclose(
+            np.moveaxis(out_ax0, 0, -1), out, rtol=1e-13, atol=1e-15
+        )
+        np.testing.assert_allclose(
+            np.moveaxis(w_ax0, 0, -1), out_w, rtol=1e-13, atol=1e-15
+        )
